@@ -18,16 +18,6 @@ Here are three requests you can use independently.
 4. Keep the diff limited to that behavior. Leave unrelated cleanup and formatting out. When coordinating agents, assign one writer per file and one owner for combined validation. Reviewers work read-only.
 5. Read the final diff against the request. Remove changes that do not contribute to the fix or its verification. Report the checks, results and unverified paths. Separate confirmed failures from assumptions.
 
-## Choose the relevant skill
-
-Codex and Claude share the same rules and skills through relative symlinks. Name a skill in the request
-or open its linked instructions when you need a specific procedure.
-
-| Task | Procedure |
-| --- | --- |
-| Change frame bytes, placement, versioning, peer adapters or extract code from a framework | [`sync-compatibility`](.agents/skills/sync-compatibility/SKILL.md) |
-| Diagnose a stall, stale model, failed transfer or teardown | [`sync-triage`](.agents/skills/sync-triage/SKILL.md) |
-
 ## Check the result
 
 Use [local checks](README.md#local-checks) for a fresh checkout. In a configured source tree run
