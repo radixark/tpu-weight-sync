@@ -27,7 +27,6 @@ or open its linked instructions when you need a specific procedure.
 | --- | --- |
 | Change frame bytes, placement, versioning, peer adapters or extract code from a framework | [`sync-compatibility`](.agents/skills/sync-compatibility/SKILL.md) |
 | Diagnose a stall, stale model, failed transfer or teardown | [`sync-triage`](.agents/skills/sync-triage/SKILL.md) |
-| Measure a TPU optimization, validate live weights or compare runs | [`sync-benchmark`](.agents/skills/sync-benchmark/SKILL.md) |
 
 ## Check the result
 
