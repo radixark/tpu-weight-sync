@@ -19,7 +19,8 @@ Limit formatting to the code you touched and review the diff for unrelated chang
 
 - Type public inputs and returns. Keep implementation helpers private. Check callers before changing a public name, keyword, default or return value.
 - Pass the specific values a helper needs. Use keywords to distinguish similar arguments and booleans. Keep existing positional contracts intact.
-- Read required fields directly. Validate optional fields at the boundary and let the configuration owner supply defaults.
+- Validate inputs at the boundary that owns the contract. Inside it, read required fields directly and rely on established invariants. Avoid speculative `if/elif/else` chains, repeated guards and silent fallbacks.
+- Before adding a branch, name a reachable input that needs different behavior. For example, reject a stale stream before installation. Keep the check under the lock if state can change between validation and use.
 - Name units and direction explicitly, such as `timeout_s`, `h2d_chunk_bytes` and `logical_to_physical`. Explain layout, alignment and completion requirements where a reader could misinterpret them.
 - Keep imports at module scope unless a dependency is optional or must load later. Importing the codec must work without Torch, Miles, SGLang or a TPU runtime.
 

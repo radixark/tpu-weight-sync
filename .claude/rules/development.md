@@ -4,7 +4,14 @@ Start with the [transfer contract](../../README.md#transfer-contract). Keep reus
 `src/tpu_weight_sync/delta/`, framework glue in the [pinned adapters](../../README.md#integration-snapshots)
 and model-specific experiments under `benchmarks/`. The shared-slice ICI backend is a separate path.
 
-- Start at the public entry point and follow the call through both peers. List consumers of a changed signature, return type or default, including wrappers, mocks and manually constructed arguments.
-- Keep stable configuration with its owner. For a new option document the default, precedence and supported combinations. Check the unset, disabled and enabled cases in shell presets, the Ray runtime environment and each affected process. Receiver-only scheduling choices must preserve the wire contract.
-- For a move, compare the old and new behavior on identical inputs before tuning. Test native acceleration against the portable path. Keep the pinned adapter revisions and patch order reproducible. Check patches in a disposable tree at the documented base.
-- Add a test that would catch a concrete failure in behavior. Prefer an independent byte oracle or a real small process group over assertions about source spelling. Run focused tests first, then affected callers. Record the actual test count and explain skips.
+- For cross-repository work, identify both adapter revisions up front. Trace changed interfaces and defaults through callers, wrappers, mocks and manually constructed arguments.
+- Avoid new environment variables. Derive behavior from existing inputs or reuse existing settings. A one-off experiment belongs in its benchmark. Add a switch only for a concrete operator choice that existing settings cannot express.
+- Document defaults, precedence and supported combinations for changed settings. Trace overrides through launchers, Ray and workers. Test unset, disabled and enabled cases where applicable. Receiver scheduling must preserve the wire contract.
+- For a move, compare old and new behavior on identical inputs before tuning. Test native acceleration against the portable path. Verify patch order in a disposable checkout at the documented base.
+
+## Keep tests focused
+
+- Identify the bug that would make the test fail. Extend an existing case when it exercises the same path. Prefer the smallest test that calls the production code and checks an observable result.
+- Keep mocks outside the behavior under test. Compare bytes from the real installer with an independent reference. For collective ordering, prefer a small real process group.
+- For the behavior being changed, merge duplicate cases and remove tests that only check source text or replay mock expectations. Preserve distinct failure modes and move any unique coverage to a real path first.
+- Run the focused tests and affected callers. Report counts and explain skips.
