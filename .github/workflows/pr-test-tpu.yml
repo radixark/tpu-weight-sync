@@ -1,0 +1,144 @@
+name: PR Test (TPU)
+
+# Runs tpu-weight-sync unit tests + 8-device v7x roundtrip smoke on the shared tpu-cluster.
+# See .github/tpu-ci/README.md for triggers and one-time WIF setup.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]
+  workflow_dispatch:
+    inputs:
+      image:
+        description: "Container image with torch_tpu, libtpu, tpu_sync_torch, and sglang-torchtpu"
+        required: false
+        type: string
+        default: "radixark/miles:dev-tpu"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    pr-test-tpu-${{ github.event.pull_request.number || github.run_id }}${{
+    (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+    github.event.label.name != 'run-ci-tpu' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    if: >-
+      github.event.action != 'closed' &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+        github.event.label.name == 'run-ci-tpu') &&
+      github.repository == 'radixark/tpu-weight-sync'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      ref: ${{ steps.plan.outputs.ref }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'run-ci-tpu') }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
+          IMAGE: ${{ github.event.inputs.image || 'radixark/miles:dev-tpu' }}
+        run: |
+          set -euo pipefail
+          run=false
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            run=true
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ "$HAS_LABEL" = "true" ]; then
+            if [ "$SAME_REPO" != "true" ]; then
+              echo "::error::TPU CI cannot run on a fork PR (no cluster credentials); push the branch to radixark/tpu-weight-sync"
+              exit 1
+            fi
+            run=true
+          fi
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GKE_ZONE: us-central1-c
+      GKE_CLUSTER: tpu-cluster
+      WIF_PROVIDER: projects/180183988733/locations/global/workloadIdentityPools/github/providers/github-oidc-v2
+      CI_SA: tpu-ci@sglang-torchtpu.iam.gserviceaccount.com
+      RUN_LABEL: tws-${{ github.run_id }}-${{ github.run_attempt }}
+      TIMEOUT_MINUTES: "45"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.CI_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER }}
+          location: ${{ env.GKE_ZONE }}
+
+      - name: Resolve image digest
+        id: digest
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "${IMAGE} is ${IMAGE%%:*}@${digest}"
+          echo "image=${IMAGE%%:*}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Run TPU CI JobSet
+        env:
+          IMAGE: ${{ steps.digest.outputs.image }}
+          TWS_SHA: ${{ needs.plan.outputs.ref }}
+        run: |
+          set -euo pipefail
+          deadline_s=$((TIMEOUT_MINUTES * 60))
+          python3 .github/tpu-ci/render_jobset.py \
+            --image "$IMAGE" \
+            --sha "$TWS_SHA" \
+            --deadline-s "$deadline_s" \
+            --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
+          bash .github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" "tpu-weight-sync v7x smoke" \
+            $((deadline_s + 900))
+
+      - name: Refresh cluster credentials
+        if: cancelled()
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER }}
+          location: ${{ env.GKE_ZONE }}
+
+      - name: Delete this run's JobSets
+        if: cancelled()
+        run: kubectl -n tpu-ci delete jobsets -l "miles-ci-run=${RUN_LABEL}" --ignore-not-found --wait=false || true
+
+  pr-test-tpu-finish:
+    needs: [plan, smoke]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          failed=$(jq -r 'to_entries[] | select(.value.result == "failure" or .value.result == "cancelled") | .key' <<<"$NEEDS")
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$NEEDS"
+          if [ -n "$failed" ]; then
+            echo "TPU CI failed: ${failed//$'\n'/, }"
+            exit 1
+          fi
