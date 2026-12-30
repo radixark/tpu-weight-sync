@@ -128,8 +128,105 @@ jobs:
         if: cancelled()
         run: kubectl -n tpu-ci delete jobsets -l "miles-ci-run=${RUN_LABEL}" --ignore-not-found --wait=false || true
 
+  miles-smoke:
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - launcher: qwen3_4b
+            model_name: ""
+            true_on_policy: "true"
+            timeout_minutes: 90
+          - launcher: qwen3_5
+            model_name: Qwen3.5-2B
+            true_on_policy: "true"
+            timeout_minutes: 90
+    name: miles-smoke (${{ matrix.launcher }}${{ matrix.model_name && format(' {0}', matrix.model_name) || '' }} true on-policy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GKE_ZONE: us-central1-c
+      GKE_CLUSTER: tpu-cluster
+      WIF_PROVIDER: projects/180183988733/locations/global/workloadIdentityPools/github/providers/github-oidc-v2
+      CI_SA: tpu-ci@sglang-torchtpu.iam.gserviceaccount.com
+      RUN_LABEL: tws-miles-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPILE_CACHE_BUCKET: sglang-torchtpu-ci-compile-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: radixark/miles
+          ref: main
+          path: miles
+          persist-credentials: false
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.CI_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER }}
+          location: ${{ env.GKE_ZONE }}
+
+      - name: Resolve image digest
+        id: digest
+        env:
+          IMAGE: ${{ needs.plan.outputs.image }}
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "${IMAGE} is ${IMAGE%%:*}@${digest}"
+          echo "image=${IMAGE%%:*}@${digest}" >> "$GITHUB_OUTPUT"
+
+      - name: Run Miles TPU smoke against this tpu-weight-sync commit
+        env:
+          IMAGE: ${{ steps.digest.outputs.image }}
+          TWS_SHA: ${{ needs.plan.outputs.ref }}
+          LAUNCHER: ${{ matrix.launcher }}
+          MODEL_NAME: ${{ matrix.model_name }}
+          TRUE_ON_POLICY: ${{ matrix.true_on_policy }}
+          TIMEOUT_MINUTES: ${{ matrix.timeout_minutes }}
+        run: |
+          set -euo pipefail
+          deadline_s=$((TIMEOUT_MINUTES * 60))
+          miles_sha="$(git -C miles rev-parse HEAD)"
+          python3 miles/.github/tpu-ci/render_jobset.py \
+            --image "$IMAGE" \
+            --sha "$miles_sha" \
+            --launcher "$LAUNCHER" \
+            --model-name "$MODEL_NAME" \
+            --true-on-policy "$TRUE_ON_POLICY" \
+            --queue tpu-prgate-1h \
+            --recipe two_step \
+            --compile-cache-bucket "$COMPILE_CACHE_BUCKET" \
+            --tpu-weight-sync-ref "$TWS_SHA" \
+            --deadline-s "$deadline_s" \
+            --run-label "$RUN_LABEL" > "$RUNNER_TEMP/jobset.json"
+          bash miles/.github/tpu-ci/run_jobset.sh "$RUNNER_TEMP/jobset.json" \
+            "miles ${LAUNCHER} ${MODEL_NAME} @ tws ${TWS_SHA:0:10}" \
+            $((deadline_s + 1800))
+
+      - name: Refresh cluster credentials
+        if: cancelled()
+        uses: google-github-actions/get-gke-credentials@v2
+        with:
+          cluster_name: ${{ env.GKE_CLUSTER }}
+          location: ${{ env.GKE_ZONE }}
+
+      - name: Delete this run's JobSets
+        if: cancelled()
+        run: kubectl -n tpu-ci delete jobsets -l "miles-ci-run=${RUN_LABEL}" --ignore-not-found --wait=false || true
+
   pr-test-tpu-finish:
-    needs: [plan, smoke]
+    needs: [plan, smoke, miles-smoke]
     if: always()
     runs-on: ubuntu-latest
     steps:

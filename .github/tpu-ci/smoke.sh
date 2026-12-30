@@ -55,4 +55,7 @@ export TORCH_TPU_SLICEBUILDER_ADDRESSES=127.0.0.1:30100,127.0.0.1:30101,127.0.0.
 export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:---xla_tpu_use_associative_scan_emitter=false}"
 
 torchrun --standalone --nproc_per_node=8 tests/integration/tpu_roundtrip.py
+
+echo "== tpu v7x 8-device shared_slice roundtrip =="
+torchrun --standalone --nproc_per_node=8 tests/integration/shared_slice_roundtrip.py
 echo "== TPU CI PASSED =="
