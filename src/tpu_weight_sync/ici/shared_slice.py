@@ -193,18 +193,69 @@ def reset_tags() -> None:
     _membership.next_tags.clear()
 
 
+def pair_sources(
+    trainer_slice_ranks: list[int],
+    engine_slice_ranks: list[int],
+    *,
+    strategy: str = "offset",
+) -> dict[int, int]:
+    """Map each engine slice rank to the trainer slice rank that sends its weights.
+
+    ``offset`` preserves contiguous job pairing (``trainer[i % len(trainer)]``).
+    ``same_chip`` pairs co-located cores on the same chip (``dst ^ 1``) so transfers
+    ride the on-chip die-to-die link rather than cross-chip ICI.
+    """
+    if not trainer_slice_ranks or not engine_slice_ranks:
+        raise ValueError("trainer_slice_ranks and engine_slice_ranks must be nonempty")
+    trainer_set = set(trainer_slice_ranks)
+    if len(trainer_set) != len(trainer_slice_ranks):
+        raise ValueError(f"duplicate trainer slice ranks: {trainer_slice_ranks}")
+    if len(set(engine_slice_ranks)) != len(engine_slice_ranks):
+        raise ValueError(f"duplicate engine slice ranks: {engine_slice_ranks}")
+    if strategy == "offset":
+        return {
+            dst: trainer_slice_ranks[idx % len(trainer_slice_ranks)]
+            for idx, dst in enumerate(engine_slice_ranks)
+        }
+    if strategy == "same_chip":
+        mapping: dict[int, int] = {}
+        for dst in engine_slice_ranks:
+            src = dst ^ 1
+            if src not in trainer_set:
+                raise ValueError(
+                    f"same_chip pairing requires trainer rank {src} for engine rank {dst}; "
+                    f"got trainers={trainer_slice_ranks}, engines={engine_slice_ranks}"
+                )
+            mapping[dst] = src
+        return mapping
+    raise ValueError(f"unknown ICI pairing strategy: {strategy!r} (expected 'offset' or 'same_chip')")
+
+
 def post_sources(source_of: dict[int, int]) -> None:
     assert _membership is not None, "shared slice is not joined"
     for dst_slice_rank, src_slice_rank in source_of.items():
         _membership.store.set(source_rank_key(dst_slice_rank), str(src_slice_rank))
 
 
-def send(packed: torch.Tensor, dst_slice_rank: int, *, names: list[str]) -> None:
+def send(
+    payload: torch.Tensor | list[torch.Tensor],
+    dst_slice_rank: int,
+    *,
+    names: list[str],
+) -> None:
+    """Send either a packed ``int16`` buffer or a direct list of tensors."""
     assert _membership is not None, "shared slice is not joined"
     tag = _membership.next_tags[dst_slice_rank] = _membership.next_tags.get(dst_slice_rank, 0) + 1
     key = bucket_names_key(_membership.slice_rank, dst_slice_rank, tag)
-    _membership.store.set(key, json.dumps(names))
-    _membership.backend.send([packed], dst_slice_rank, tag).wait()
+    if isinstance(payload, torch.Tensor):
+        _membership.store.set(key, json.dumps(names))
+        _membership.backend.send([payload], dst_slice_rank, tag).wait()
+    else:
+        tensors = list(payload)
+        if len(tensors) != len(names):
+            raise ValueError(f"expected {len(names)} tensors for direct ICI send, got {len(tensors)}")
+        _membership.store.set(key, json.dumps({"names": names, "packed": False}))
+        _membership.backend.send(tensors, dst_slice_rank, tag).wait()
 
 
 class SharedSliceBucket(list[tuple[str, torch.Tensor]]):
@@ -240,19 +291,32 @@ class SharedSliceReceiver:
         shapes: list[list[int]],
         device: torch.device | str,
     ) -> list[tuple[str, torch.Tensor]]:
-        """Ignore rank 0's ``names``; read this rank's own posted names from the store."""
+        """Ignore rank 0's ``names``; read this rank's own posted metadata from the store."""
         resolved_dtypes = [_dtype(dtype) for dtype in dtypes]
+        self._next_tag += 1
+        key = bucket_names_key(self._src_slice_rank, self._slice_rank, self._next_tag)
+        raw_meta = json.loads(self._store.get(key))
+        self._store.delete_key(key)
+        if isinstance(raw_meta, dict) and raw_meta.get("packed") is False:
+            own_names = raw_meta["names"]
+            assert len(own_names) == len(shapes), (len(own_names), len(shapes))
+            buffers = [
+                torch.empty(shape, dtype=dtype, device=device)
+                for shape, dtype in zip(shapes, resolved_dtypes, strict=True)
+            ]
+            self._backend.recv(buffers, self._src_slice_rank, self._next_tag).wait()
+            if buffers:
+                # wait() returns once buffers are announced, not once bytes land; read 1 element to fence.
+                buffers[-1].view(-1)[:1].cpu()
+            return SharedSliceBucket(zip(own_names, buffers, strict=True))
+        own_names = raw_meta
         numels = [math.prod(shape) for shape in shapes]
         regions = packed_regions(numels, resolved_dtypes)
         offset, size = regions[-1]
         packed = torch.empty((offset + size) // 2, dtype=torch.int16, device=device)
-        self._next_tag += 1
         self._backend.recv([packed], self._src_slice_rank, self._next_tag).wait()
         # wait() returns once the buffer is announced, not once bytes land; read 1 element to fence.
         packed[:1].cpu()
-        key = bucket_names_key(self._src_slice_rank, self._slice_rank, self._next_tag)
-        own_names = json.loads(self._store.get(key))
-        self._store.delete_key(key)
         assert len(own_names) == len(shapes), (len(own_names), len(shapes))
         return SharedSliceBucket(
             (

@@ -114,7 +114,11 @@ class UpdateWeightIci(WeightTransferProtocol):
                 f"--dp-replicate-size {self.args.backend.dp_replicate_size}) at an offset that is a "
                 f"multiple of {shard_group}, got {engine_gpu_counts} at offsets {engine_gpu_offsets}"
             )
-        source_of = {dst: (dst - trainer_size) % trainer_size for dst in engine_slice_ranks}
+        source_of = shared_slice.pair_sources(
+            list(range(trainer_size)),
+            engine_slice_ranks,
+            strategy="offset",
+        )
         self.rollout_engines = rollout_engines
         self.cell_updaters_of_cell_id = create_rollout_cell_updaters(
             self.args, rollout_engines, engine_cell_ids
@@ -155,10 +159,14 @@ class UpdateWeightIci(WeightTransferProtocol):
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         names = [name for name, _ in bucket]
         pack_error = None
-        packed = None
+        payload: list[torch.Tensor] | torch.Tensor | None = None
         try:
             if self._dst_slice_ranks or dist.get_rank() == 0:
-                packed = shared_slice.pack([tensor for _, tensor in bucket])
+                tensors = [tensor for _, tensor in bucket]
+                if any(tensor.dtype.itemsize % 2 != 0 for tensor in tensors):
+                    raise ValueError("ICI weight transfer requires even-byte tensor dtypes")
+                # Direct multi-tensor send avoids pack() copies and padding without libtpu small-send overhead.
+                payload = [tensor.detach().contiguous() for tensor in tensors]
         except Exception as error:  # noqa: BLE001 - agreed across ranks in _finish_load
             pack_error = error
         self._finish_load(pack_error)
@@ -177,8 +185,8 @@ class UpdateWeightIci(WeightTransferProtocol):
             ]
         with timer("ici_send"):
             for dst_slice_rank in self._dst_slice_ranks:
-                shared_slice.send(packed, dst_slice_rank, names=names)
-        self._pending_load = futures, packed
+                shared_slice.send(payload, dst_slice_rank, names=names)
+        self._pending_load = futures, payload
         if not self._streaming:
             self._finish_load()
 

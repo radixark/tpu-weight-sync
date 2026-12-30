@@ -210,3 +210,78 @@ def test_raiden_auto_h2d_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
         assert [n for n, _ in out] == ["w"]
     finally:
         rx.shutdown()
+
+
+def test_ici_pair_sources_and_direct_roundtrip() -> None:
+    import json
+
+    assert shared_slice.pair_sources([0, 1, 2, 3], [4, 5, 6, 7], strategy="offset") == {
+        4: 0,
+        5: 1,
+        6: 2,
+        7: 3,
+    }
+    assert shared_slice.pair_sources([0, 2, 4, 6], [1, 3, 5, 7], strategy="same_chip") == {
+        1: 0,
+        3: 2,
+        5: 4,
+        7: 6,
+    }
+    with pytest.raises(ValueError, match="same_chip"):
+        shared_slice.pair_sources([0, 1, 2, 3], [4, 5, 6, 7], strategy="same_chip")
+
+    # Exercise direct multi-tensor send and receive round-trip with fake store/backend.
+    class _Store:
+        def __init__(self):
+            self.kv = {}
+
+        def set(self, k, v):
+            self.kv[k] = v
+
+        def get(self, k):
+            return self.kv[k]
+
+        def delete_key(self, k):
+            self.kv.pop(k, None)
+
+    class _Work:
+        def wait(self):
+            return None
+
+    class _Backend:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, tensors, _dst, _tag):
+            self.sent.append([t.clone() for t in tensors])
+            return _Work()
+
+        def recv(self, buffers, _src, _tag):
+            src_list = self.sent.pop(0)
+            for dst, src in zip(buffers, src_list, strict=True):
+                dst.copy_(src)
+            return _Work()
+
+    store = _Store()
+    backend = _Backend()
+    old_mem = shared_slice._membership
+    shared_slice._membership = shared_slice._Membership(backend=backend, store=store, slice_rank=0)
+    try:
+        t0 = torch.tensor([[1.0, -2.5]], dtype=torch.bfloat16)
+        t1 = torch.tensor([3.0, 4.0, 5.0], dtype=torch.float32)
+        shared_slice.send([t0, t1], dst_slice_rank=1, names=["w0", "w1"])
+        assert json.loads(store.kv["bucket_names:0:1:1"]) == {"names": ["w0", "w1"], "packed": False}
+        rx = shared_slice.SharedSliceReceiver(backend, store, src_slice_rank=0, slice_rank=1)
+        got = rx.receive(["ignored"], ["bfloat16", "float32"], [[1, 2], [3]], "cpu")
+        assert [n for n, _ in got] == ["w0", "w1"]
+        assert torch.equal(got[0][1].view(torch.int16), t0.view(torch.int16))
+        assert torch.equal(got[1][1].view(torch.int32), t1.view(torch.int32))
+        assert isinstance(got, shared_slice.SharedSliceBucket)
+        # Legacy packed metadata remains readable.
+        packed = shared_slice.pack([t0])
+        shared_slice.send(packed, dst_slice_rank=1, names=["w0"])
+        got_packed = rx.receive(["ignored"], ["bfloat16"], [[1, 2]], "cpu")
+        assert [n for n, _ in got_packed] == ["w0"]
+        assert torch.equal(got_packed[0][1].view(torch.int16), t0.view(torch.int16))
+    finally:
+        shared_slice._membership = old_mem
