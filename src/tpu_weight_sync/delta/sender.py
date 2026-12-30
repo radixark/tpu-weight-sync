@@ -726,11 +726,19 @@ class Sender:
             if not self._sndbuf_logged:
                 self._sndbuf_logged = True
                 eff_sndbuf = new_sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
-                logger.info(
-                    "[tpu-delta-numa] requested SO_SNDBUF=%d effective=%d (kernel doubles & caps at 2*wmem_max)",
-                    req_sndbuf,
-                    eff_sndbuf,
-                )
+                if eff_sndbuf < req_sndbuf:
+                    logger.warning(
+                        "[tpu-delta-numa] requested SO_SNDBUF=%d clamped to effective=%d "
+                        "(disables TCP autotuning; unset TPU_DELTA_SO_SNDBUF or raise net.core.wmem_max)",
+                        req_sndbuf,
+                        eff_sndbuf,
+                    )
+                else:
+                    logger.info(
+                        "[tpu-delta-numa] requested SO_SNDBUF=%d effective=%d (kernel doubles & caps at 2*wmem_max)",
+                        req_sndbuf,
+                        eff_sndbuf,
+                    )
         new_sock.settimeout(self.timeout_s)
         with self._conns_lock:
             existing = self._conns.get(data_addr)

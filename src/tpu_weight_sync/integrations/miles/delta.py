@@ -1896,6 +1896,12 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
         if not updaters:
             raise RuntimeError("[tpu-delta] no rollout engines available for weight sync")
         if self._coordinator is None:
+            raw_local_world = os.environ.get("LOCAL_WORLD_SIZE", "").strip()
+            trainer_host_count = (
+                max(1, -(-dist.get_world_size() // int(raw_local_world)))
+                if raw_local_world and int(raw_local_world) > 0
+                else None
+            )
             self._coordinator = Coordinator(
                 bind_ip=NodeProbeMixin._get_node_ip(),
                 world_size=dist.get_world_size(),
@@ -1905,6 +1911,7 @@ class UpdateWeightTpuDelta(WeightTransferProtocol):
                 timeout_s=self.args.update_weight_engine_request_timeout,
                 registration_timeout_s=self._registration_timeout_s,
                 expert_layout=self._expert_layout,
+                trainer_host_count=trainer_host_count,
             )
         return self._coordinator.prepare(
             weight_shapes=weight_shapes,

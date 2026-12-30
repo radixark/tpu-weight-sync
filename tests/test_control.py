@@ -96,3 +96,34 @@ def test_plan_and_placement_are_bound_to_the_stream():
             coordinator.install(full)
         coordinator.install(retry)
         coordinator.commit(retry)
+
+
+def test_relay_gated_on_rollout_host_count():
+    def _ep(ip, port):
+        return {
+            "data_addr": f"{ip}:{port}",
+            "tp_rank": 0,
+            "tp_size": 1,
+            "ep_rank": 0,
+            "ep_size": 1,
+            "tp_shard_non_expert": True,
+            "supports_relay": True,
+            "stream_install": True,
+            "expert_layout": "row_major",
+        }
+
+    with closing(
+        Coordinator(
+            bind_ip="127.0.0.1",
+            world_size=1,
+            engine_tp_sizes={"c0": 1, "c1": 1},
+            dispatch=lambda _h, p: list(p),
+            timeout_s=1,
+            registration_timeout_s=1,
+            trainer_host_count=2,
+        )
+    ) as coord:
+        coord.endpoints = {"c0": [_ep("10.0.0.1", 1000)], "c1": [_ep("10.0.0.2", 1000)]}
+        assert coord.can_relay_full(["c0", "c1"]) is False
+        coord.endpoints["c2"] = [_ep("10.0.0.3", 1000)]
+        assert coord.can_relay_full(["c0", "c1", "c2"]) is True

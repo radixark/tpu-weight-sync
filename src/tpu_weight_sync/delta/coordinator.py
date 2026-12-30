@@ -505,16 +505,20 @@ class Coordinator:
         registration_timeout_s: float,
         expert_layout: str = _EXPERT_LAYOUT_ROW_MAJOR,
         allow_partial_prepare: bool = False,
+        trainer_host_count: int | None = None,
     ) -> None:
         if world_size < 1 or not engine_tp_sizes or any(size < 1 for size in engine_tp_sizes.values()):
             raise ValueError("expected at least one trainer and a positive TP size per engine")
         if expert_layout not in _VALID_EXPERT_LAYOUTS:
             raise ValueError(f"unsupported expert layout {expert_layout!r}")
+        if trainer_host_count is not None and trainer_host_count < 1:
+            raise ValueError(f"trainer_host_count must be positive, got {trainer_host_count!r}")
         self.bind_ip = bind_ip
         self.world_size = world_size
         self._engine_tp_sizes = dict(engine_tp_sizes)
         self._dispatch = dispatch
         self._allow_partial_prepare = allow_partial_prepare
+        self._trainer_host_count = trainer_host_count
         self.timeout_s = timeout_s
         self._registration_timeout_s = registration_timeout_s
         self._expert_layout = expert_layout
@@ -676,6 +680,15 @@ class Coordinator:
             return False
         if not all(ep["supports_relay"] for cell in cells for ep in self.endpoints[cell]):
             return False
+        if self._trainer_host_count is not None:
+            # Skip 2-hop relay when rollout ingress does not exceed trainer egress capacity.
+            rollout_hosts = {
+                _parse_host_port(ep["data_addr"])[0]
+                for cell in cells
+                for ep in self.endpoints[cell]
+            }
+            if len(rollout_hosts) <= self._trainer_host_count:
+                return False
         ref_lanes = self._engine_lanes(cells[0])
         return all(self._engine_lanes(cell) == ref_lanes for cell in cells[1:])
 
