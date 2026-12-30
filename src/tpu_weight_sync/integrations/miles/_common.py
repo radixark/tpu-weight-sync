@@ -16,6 +16,7 @@ def call_plugin_engines(
     *,
     flush_cache: bool,
     label: str,
+    require_alive: bool = True,
 ) -> list[Any]:
     """Invoke ``/plugin_weight_update`` on every updater and return healthy survivors."""
     futures = [
@@ -40,6 +41,6 @@ def call_plugin_engines(
                 RuntimeError(f"[{label}] {handler} rejected by cell {updater.cell_id}: {res}")
             )
     alive = [u for u in updaters if not u.is_errored]
-    if not alive:
+    if require_alive and not alive:
         raise RuntimeError(f"[{label}] {handler} failed on all rollout engines")
     return alive

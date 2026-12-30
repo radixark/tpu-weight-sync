@@ -122,7 +122,7 @@ def register_trainer_weights(
 
 
 class RaidenTransferController:
-    """Rank-zero owner of an in-process RaidenController and its RPC server."""
+    """Owner of an in-process RaidenController and its RPC server."""
 
     def __init__(self, *, bind_ip: str) -> None:
         module = controller_module()
@@ -132,7 +132,27 @@ class RaidenTransferController:
         self.address = f"{bind_ip}:{port}"
         logger.info("[tpu-sync] RaidenController started at %s", self.address)
 
-    def wait_and_transfer(
+    @staticmethod
+    def _transfer_units(src_ranks: int, dst_units_by_cell: dict[str, int]) -> tuple[list[Any], list[Any]]:
+        src_units = [unit_id("trainer", rank) for rank in range(src_ranks)]
+        dst_units = [
+            unit_id(engine_job_name(cell_id), rank)
+            for cell_id, tp_size in dst_units_by_cell.items()
+            for rank in range(tp_size)
+        ]
+        return src_units, dst_units
+
+    def wait_registered(
+        self,
+        *,
+        src_ranks: int,
+        dst_units_by_cell: dict[str, int],
+        timeout_s: float,
+    ) -> None:
+        src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
+        wait_for_registration(self._controller, src_units + dst_units, timeout_s=timeout_s)
+
+    def transfer(
         self,
         *,
         src_ranks: int,
@@ -140,16 +160,11 @@ class RaidenTransferController:
         sync_uuid: int,
         parallelism: int,
         group_size: int,
-        registration_timeout_s: float,
-        transfer_timeout_s: float,
+        timeout_s: float,
+        skip_d2h: bool = False,
     ) -> None:
-        src_units = [unit_id("trainer", rank) for rank in range(src_ranks)]
-        dst_units = [
-            unit_id(engine_job_name(cell_id), rank)
-            for cell_id, tp_size in dst_units_by_cell.items()
-            for rank in range(tp_size)
-        ]
-        wait_for_registration(self._controller, src_units + dst_units, timeout_s=registration_timeout_s)
+        src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
+        extra: dict[str, Any] = {"skip_d2h": True} if skip_d2h else {}
         transfer = self._controller.start_transfer(
             src_units=src_units,
             dst_units=dst_units,
@@ -161,5 +176,40 @@ class RaidenTransferController:
             group_size=group_size,
             uuid=sync_uuid,
             req_id=f"miles-{sync_uuid}-{time.time_ns()}",
+            **extra,
         )
-        asyncio.run(asyncio.wait_for(transfer.wait(), timeout=transfer_timeout_s))
+        asyncio.run(asyncio.wait_for(transfer.wait(), timeout=timeout_s))
+
+    def wait_and_transfer(
+        self,
+        *,
+        src_ranks: int,
+        dst_units_by_cell: dict[str, int],
+        sync_uuid: int,
+        parallelism: int,
+        group_size: int,
+        registration_timeout_s: float,
+        transfer_timeout_s: float,
+        skip_d2h: bool = False,
+    ) -> None:
+        self.wait_registered(
+            src_ranks=src_ranks,
+            dst_units_by_cell=dst_units_by_cell,
+            timeout_s=registration_timeout_s,
+        )
+        self.transfer(
+            src_ranks=src_ranks,
+            dst_units_by_cell=dst_units_by_cell,
+            sync_uuid=sync_uuid,
+            parallelism=parallelism,
+            group_size=group_size,
+            timeout_s=transfer_timeout_s,
+            skip_d2h=skip_d2h,
+        )
+
+    def stop(self) -> None:
+        """Stop the controller RPC server (idempotent)."""
+        server, self._server = self._server, None
+        self._controller = None
+        if server is not None:
+            server.stop()

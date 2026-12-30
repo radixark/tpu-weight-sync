@@ -7,6 +7,7 @@ import argparse
 import logging
 import time
 from collections.abc import Callable, Iterator, Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -37,6 +38,15 @@ from tpu_weight_sync.raiden.manifest import (
 )
 
 logger = logging.getLogger(__name__)
+
+_HOST_SUPPORTS_COORDINATOR = hasattr(WeightTransferProtocol, "create_coordinator")
+_PUBLISH_IMPL_METRIC_KEYS: tuple[str, ...] = (
+    "tpu_sync/init_receiver_s",
+    "tpu_sync/prepare_receive_s",
+    "tpu_sync/registration_s",
+    "tpu_sync/d2h_net_s",
+    "tpu_sync/engine_install_s",
+)
 
 
 class RaidenConfig(BaseConfig):
@@ -69,11 +79,51 @@ class RaidenConfig(BaseConfig):
             ),
         ),
     ] = True
+    tpu_sync_return_after_d2h: A[
+        bool,
+        Arg(
+            action=argparse.BooleanOptionalAction,
+            help=(
+                "Return control after D2H staging and HBM unbind on warm tpu-sync transfers so "
+                "network transfer and engine install overlap with training."
+            ),
+        ),
+    ] = False
 
 
 def _sync_accelerator() -> None:
     if torch.accelerator.is_available():
         torch.accelerator.synchronize()
+
+
+def _run_d2h(synchronizer: Any) -> None:
+    future = synchronizer.d2h()
+    if future is None:
+        raise RuntimeError(
+            "[tpu-sync] WeightSynchronizer.d2h() returned None instead of a RaidenFuture; "
+            "upgrade tpu-sync-torch to use --tpu-sync-return-after-d2h"
+        )
+    future.wait()
+    if not future.ok():
+        raise RuntimeError(f"[tpu-sync] D2H failed: {future.error_message()}")
+
+
+def _all_ranks_true(flag: bool) -> bool:
+    world = dist.get_world_size()
+    if world <= 1:
+        return flag
+    flags: list[bool | None] = [None] * world
+    dist.all_gather_object(flags, flag, group=get_gloo_group())
+    return all(bool(item) for item in flags)
+
+
+def assert_engines_supported(updaters: Sequence[Any]) -> None:
+    for updater in updaters:
+        server_info = updater.submit_client_call("get_server_info").result()
+        if server_info is not None and server_info.get("speculative_algorithm"):
+            raise ValueError(
+                f"tpu-sync weight transfer does not support speculative decoding yet (cell {updater.cell_id})."
+            )
 
 
 def _model_splits_experts(model_config: object) -> bool:
@@ -96,10 +146,13 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
 
     config_class = RaidenConfig
     supports_sender_failover = False
+    use_weight_update_session = not _HOST_SUPPORTS_COORDINATOR
+    supports_background_sync = _HOST_SUPPORTS_COORDINATOR
     required_placement = WeightUpdatePlacement(gather_pp=False, gather_ep=False, gather_fsdp=False)
 
     def __init__(self, args) -> None:
         super().__init__(args)
+        self._coordinated = _HOST_SUPPORTS_COORDINATOR
         self._parallelism = args.tpu_sync_parallelism
         self._group_size = args.tpu_sync_group_size
         self._registration_timeout_s = args.tpu_sync_registration_timeout
@@ -114,6 +167,23 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._sync_counter = 0
         self._collected_weights: list[LocalWeight] = []
         self._iter_t0: float | None = None
+
+        self._stage_configured = False
+        self._d2h_and_unbind = False
+        self._has_pending_sync = False
+        self._pending_publish_payload: dict[str, Any] | None = None
+        self._last_stage_s: float | None = None
+        self._poisoned = False
+
+    @classmethod
+    def create_coordinator(cls, args):
+        if not _HOST_SUPPORTS_COORDINATOR:
+            raise RuntimeError(
+                "UpdateWeightTpuSync.create_coordinator requires a Miles version with WeightUpdateCoordinator."
+            )
+        from tpu_weight_sync.integrations.miles.raiden_coordinator import RaidenCoordinator
+
+        return RaidenCoordinator(args)
 
     @classmethod
     def validate_args(cls, args) -> None:
@@ -137,6 +207,14 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         assert not args.enable_mtp_training, "tpu-sync weight transfer does not support MTP training yet."
         if getattr(args, "sglang_speculative_algorithm", None):
             raise ValueError("tpu-sync weight transfer does not support speculative decoding yet.")
+        if args.tpu_sync_return_after_d2h:
+            assert _HOST_SUPPORTS_COORDINATOR, (
+                "--tpu-sync-return-after-d2h requires a Miles version with "
+                "WeightTransferProtocol.create_coordinator."
+            )
+            assert not args.log_inference_engine_weight_checksums, (
+                "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
+            )
 
     @classmethod
     def validate_model_config(cls, args, model_config: object) -> None:
@@ -147,6 +225,102 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 "state_dict_adapter splits MoE routed experts per rank, so trainer ranks emit "
                 "different HF weight manifests."
             )
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return self._has_pending_sync
+
+    def _check_not_poisoned(self) -> None:
+        if self._poisoned:
+            raise RuntimeError(
+                "[tpu-sync] protocol is poisoned after a transfer timeout or cancellation; "
+                "further syncs are disallowed"
+            )
+
+    def _unbind_weights(self) -> None:
+        try:
+            if self._weights_bound and self._synchronizer is not None:
+                self._synchronizer.unbind_weights()
+        finally:
+            self._weights_bound = False
+            self._stage_configured = False
+            self._d2h_and_unbind = False
+            self._pending_publish_payload = None
+            self._collected_weights.clear()
+            self._iter_t0 = None
+
+    def set_attempt_context(self, context: object) -> None:
+        if not self._coordinated:
+            raise RuntimeError("[tpu-sync] set_attempt_context() called on a host without coordinator support")
+        if not isinstance(context, dict):
+            raise TypeError(f"[tpu-sync] expected dict attempt_context, got {type(context).__name__}")
+        missing = {"controller_address", "d2h_and_unbind"} - context.keys()
+        if missing:
+            raise KeyError(f"[tpu-sync] attempt_context missing required keys: {sorted(missing)}")
+        controller_address = context["controller_address"]
+        d2h_and_unbind = context["d2h_and_unbind"]
+        if not isinstance(controller_address, str) or not controller_address:
+            raise ValueError("[tpu-sync] controller_address must be a non-empty string")
+        if not isinstance(d2h_and_unbind, bool):
+            raise TypeError(f"[tpu-sync] d2h_and_unbind must be a bool, got {type(d2h_and_unbind).__name__}")
+        self._check_not_poisoned()
+        if self._weights_bound or self._has_pending_sync:
+            raise RuntimeError(
+                "[tpu-sync] previous staged weights are still bound or pending; settle them before staging again"
+            )
+        if self._controller_address is not None and self._controller_address != controller_address:
+            self._signature = None
+        self._controller_address = controller_address
+        self._d2h_and_unbind = d2h_and_unbind
+        self._pending_publish_payload = None
+        self._stage_configured = True
+
+    def pop_pending_publish_payload(self) -> dict[str, Any] | None:
+        payload, self._pending_publish_payload = self._pending_publish_payload, None
+        return payload
+
+    def wait_pending_sync(self) -> None:
+        if self._has_pending_sync:
+            raise RuntimeError(
+                "[tpu-sync] coordinated weight sync must be settled via "
+                "complete_coordinated_sync(publish_result), not wait_pending_sync()"
+            )
+
+    def complete_coordinated_sync(self, publish_result) -> None:
+        from miles.backends.training_utils.weight_update.protocol import WeightUpdatePublishStatus
+
+        if not self._coordinated:
+            raise RuntimeError(
+                "[tpu-sync] complete_coordinated_sync() called on a host without coordinator support"
+            )
+        if not self._has_pending_sync:
+            return
+        status = publish_result.status
+        if status is WeightUpdatePublishStatus.UNKNOWN:
+            # Keep bound tensors and local references alive so an unresolved background transfer
+            # cannot hit a use-after-free, and refuse all future syncs on this protocol instance.
+            self._poisoned = True
+            self._has_pending_sync = False
+            self._stage_configured = False
+            self._d2h_and_unbind = False
+            self._pending_publish_payload = None
+            self._last_stage_s = None
+            self._iter_t0 = None
+            return
+        if status not in (WeightUpdatePublishStatus.SUCCEEDED, WeightUpdatePublishStatus.FAILED):
+            raise ValueError(f"[tpu-sync] unexpected publish status: {status!r}")
+        t0 = time.perf_counter()
+        self._unbind_weights()
+        unbind_s = time.perf_counter() - t0
+        self._has_pending_sync = False
+        stage_s, self._last_stage_s = self._last_stage_s, None
+        if status is WeightUpdatePublishStatus.SUCCEEDED and dist.get_rank() == 0:
+            metrics = dict(publish_result.metrics)
+            self.update_weight_metrics.update(metrics)
+            if stage_s is not None:
+                self.update_weight_metrics["tpu_sync/total_transfer_s"] = (
+                    stage_s + sum(metrics[key] for key in _PUBLISH_IMPL_METRIC_KEYS) + unbind_s
+                )
 
     def connect(
         self,
@@ -159,19 +333,33 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         selector: str,
     ) -> None:
         self.rollout_engines = rollout_engines
-        self.cell_updaters_of_cell_id = create_rollout_cell_updaters(
-            self.args, rollout_engines, engine_cell_ids
-        )
         self.group_name = "miles-tpu-sync"
         self.is_sender = True
-        self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
-        self._receivers_registered = False
+        if self._coordinated:
+            self.cell_updaters_of_cell_id = {}
+        else:
+            self.cell_updaters_of_cell_id = create_rollout_cell_updaters(
+                self.args, rollout_engines, engine_cell_ids
+            )
+            self._engine_tp_sizes = dict(zip(engine_cell_ids, engine_gpu_counts or (), strict=True))
+            self._receivers_registered = False
 
     def begin_sync(
         self,
         weight_version: int,
         iter_buckets: Callable[..., Iterator[list[tuple[str, torch.Tensor]]]],
     ) -> bool:
+        if self._coordinated:
+            self._check_not_poisoned()
+            if self._weights_bound or self._has_pending_sync:
+                raise RuntimeError("[tpu-sync] cannot begin a new sync while previous staged weights remain bound")
+            if not self._stage_configured or not self._controller_address:
+                raise RuntimeError(
+                    "[tpu-sync] set_attempt_context() must be called before staging weights; "
+                    "orchestrator coordinator context is missing"
+                )
+            self._pending_publish_payload = None
+            self._last_stage_s = None
         self._collected_weights = []
         self._iter_t0 = None
         return True
@@ -199,6 +387,9 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._collected_weights.append((name, local, block))
 
     def after_base_weights(self) -> None:
+        if self._coordinated:
+            self._after_base_weights_coordinated()
+            return
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
         try:
             local_weights = sorted(self._collected_weights, key=lambda item: item[0])
@@ -258,6 +449,97 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 t_end - t_push,
             )
 
+    def _after_base_weights_coordinated(self) -> None:
+        self._check_not_poisoned()
+        if not self._stage_configured or not self._controller_address:
+            raise RuntimeError(
+                "[tpu-sync] set_attempt_context() must be called before after_base_weights(); "
+                "orchestrator coordinator context is missing"
+            )
+        t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
+        try:
+            local_weights = sorted(self._collected_weights, key=lambda item: item[0])
+            _sync_accelerator()
+            t_iter = time.perf_counter()
+
+            weight_shapes, weight_dtypes = gather_and_validate_manifest(
+                local_weights, group=get_gloo_group()
+            )
+            manifest = [[name, list(shape), weight_dtypes[name]] for name, shape in weight_shapes.items()]
+
+            with agree_on_failure_context(context="[tpu-sync] bind weights"):
+                reused_signature = self._bind(local_weights)
+            t_bind = time.perf_counter()
+
+            skip_d2h = False
+            t_d2h = t_bind
+            t_unbind = t_bind
+            if self._d2h_and_unbind and _all_ranks_true(reused_signature):
+                with agree_on_failure_context(context="[tpu-sync] d2h"):
+                    _run_d2h(self._synchronizer)
+                t_d2h = time.perf_counter()
+                self._synchronizer.unbind_weights()
+                self._weights_bound = False
+                self._collected_weights.clear()
+                dist.barrier(group=get_gloo_group())
+                t_unbind = time.perf_counter()
+                skip_d2h = True
+            else:
+                dist.barrier(group=get_gloo_group())
+                t_bind = time.perf_counter()
+
+            self._pending_publish_payload = {
+                "manifest": manifest,
+                "num_trainer_ranks": dist.get_world_size(),
+                "skip_d2h": skip_d2h,
+            }
+            self._has_pending_sync = True
+        except BaseException:
+            self._has_pending_sync = False
+            self._unbind_weights()
+            raise
+        finally:
+            self._stage_configured = False
+            self._d2h_and_unbind = False
+            self._iter_t0 = None
+
+        if dist.get_rank() == 0:
+            if skip_d2h:
+                exposed_s = t_unbind - t0
+                self.update_weight_metrics.update(
+                    {
+                        "tpu_sync/iter_local_s": t_iter - t0,
+                        "tpu_sync/bind_s": t_bind - t_iter,
+                        "tpu_sync/d2h_s": t_d2h - t_bind,
+                        "tpu_sync/unbind_s": t_unbind - t_d2h,
+                        "tpu_sync/exposed_s": exposed_s,
+                    }
+                )
+                logger.info(
+                    "[tpu-sync] staged %d tensors (skip_d2h=True exposed=%.3fs "
+                    "iter=%.3fs bind=%.3fs d2h=%.3fs unbind=%.3fs)",
+                    len(manifest),
+                    exposed_s,
+                    t_iter - t0,
+                    t_bind - t_iter,
+                    t_d2h - t_bind,
+                    t_unbind - t_d2h,
+                )
+            else:
+                self._last_stage_s = t_bind - t0
+                self.update_weight_metrics.update(
+                    {
+                        "tpu_sync/iter_local_s": t_iter - t0,
+                        "tpu_sync/bind_s": t_bind - t_iter,
+                    }
+                )
+                logger.info(
+                    "[tpu-sync] staged %d tensors (iter=%.3fs bind=%.3fs)",
+                    len(manifest),
+                    t_iter - t0,
+                    t_bind - t_iter,
+                )
+
     def _ensure_controller(self) -> None:
         if self._controller_address is not None:
             return
@@ -269,13 +551,13 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         dist.broadcast_object_list(address, src=0, group=get_gloo_group())
         self._controller_address = address[0]
 
-    def _bind(self, local_weights: list[LocalWeight]) -> None:
+    def _bind(self, local_weights: list[LocalWeight]) -> bool:
         signature = [(name, tuple(t.shape), t.dtype, block) for name, t, block in local_weights]
         tensors = [[t] for _, t, _ in local_weights]
         if signature == self._signature:
             self._synchronizer.bind_weights(tensors)
             self._weights_bound = True
-            return
+            return True
         bind_ip = NodeProbeMixin._get_node_ip()
         self._synchronizer = new_weight_synchronizer(
             tensors, parallelism=self._parallelism, bind_ip=bind_ip
@@ -290,14 +572,10 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             bind_ip=bind_ip,
         )
         self._signature = signature
+        return False
 
     def _assert_engines_supported(self) -> None:
-        for cell_id, updater in self.cell_updaters_of_cell_id.items():
-            server_info = updater.submit_client_call("get_server_info").result()
-            if server_info is not None and server_info.get("speculative_algorithm"):
-                raise ValueError(
-                    f"tpu-sync weight transfer does not support speculative decoding yet (cell {cell_id})."
-                )
+        assert_engines_supported(list(self.cell_updaters_of_cell_id.values()))
 
     def _push(
         self,
