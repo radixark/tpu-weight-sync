@@ -173,6 +173,7 @@ class TpuSyncReceiver:
         tp_device_group: Any = None,
         tp_cpu_group: Any = None,
         release_staging_hbm: bool = True,
+        auto_h2d: bool = True,
         transfer_timeout_s: float = DEFAULT_TRANSFER_TIMEOUT_S,
         unroll_grouped_experts: bool = True,
     ) -> None:
@@ -187,6 +188,7 @@ class TpuSyncReceiver:
         self._tp_device_group = tp_device_group
         self._tp_cpu_group = tp_cpu_group
         self._release_staging_hbm = release_staging_hbm
+        self._auto_h2d = auto_h2d
         self._transfer_timeout_s = float(transfer_timeout_s)
         self._active_wait_thread: threading.Thread | None = None
         self._synchronizer: Any = None
@@ -216,7 +218,10 @@ class TpuSyncReceiver:
         self._sync_device()
 
         self._synchronizer = new_weight_synchronizer(
-            [[t] for t in self._staging], parallelism=parallelism, bind_ip=bind_ip
+            [[t] for t in self._staging],
+            parallelism=parallelism,
+            bind_ip=bind_ip,
+            auto_h2d=self._auto_h2d,
         )
         data_addr = pick_data_endpoint(self._synchronizer, bind_ip, tp_rank)
         ctrl_addr = f"{bind_ip}:{self._synchronizer.listener_port}"
@@ -364,7 +369,8 @@ class TpuSyncReceiver:
                     "staging tensors; call tpu_sync.prepare_receive before the transfer"
                 )
             staging = self._staging
-            self._synchronizer.h2d()
+            if not self._auto_h2d:
+                self._synchronizer.h2d()
             self._sync_device()
             t_h2d = time.perf_counter()
 

@@ -141,3 +141,72 @@ def test_pyproject_declares_sglang_entry_points() -> None:
     assert eps["sglang_tpu.shared_slice_bootstrap"]["tpu_shared_slice"] == (
         "tpu_weight_sync.integrations.sglang:get_shared_slice_bootstrap"
     )
+
+
+def test_raiden_auto_h2d_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from unittest.mock import Mock
+
+    from tpu_weight_sync.raiden import controller, receiver
+
+    captured: list[dict] = []
+
+    class _FakeWS:
+        def __init__(self, tensors, **kwargs):
+            captured.append(kwargs)
+            self.listener_port = 1234
+            self.local_port = 5678
+
+        def get_local_endpoints(self):
+            return []
+
+        def wait_for_transfer_completion(self, _uuid):
+            return None
+
+        def h2d(self):
+            raise AssertionError("explicit h2d() must not run when auto_h2d=True")
+
+        def unbind_weights(self):
+            return None
+
+        def shutdown(self):
+            return None
+
+    fake_ws_mod = types.SimpleNamespace(WeightSynchronizer=_FakeWS)
+    monkeypatch.setitem(sys.modules, "tpu_sync.api.torch.weight_synchronizer", fake_ws_mod)
+    controller.new_weight_synchronizer([[torch.zeros(2)]], parallelism=1, bind_ip="127.0.0.1")
+    assert captured[-1]["auto_h2d"] is False
+
+    fake_ctrl = Mock()
+    fake_pb2 = types.SimpleNamespace(VariableMetadataProto=lambda **kw: kw)
+    fake_rpc = types.SimpleNamespace(
+        RaidenControllerClientFacade=lambda *_a, **_kw: fake_ctrl,
+    )
+    monkeypatch.setitem(sys.modules, "tpu_sync.rpc.raiden_controller", fake_rpc)
+    monkeypatch.setitem(sys.modules, "tpu_sync.rpc.raiden_service_pb2", fake_pb2)
+    monkeypatch.setitem(
+        sys.modules,
+        "tpu_sync.api.common",
+        types.SimpleNamespace(RaidenId=lambda **kw: kw),
+    )
+    rx = receiver.TpuSyncReceiver(
+        device=torch.device("cpu"),
+        controller_address="127.0.0.1:9999",
+        job_name="engine-c0",
+        weight_shapes={"w": [2, 2]},
+        weight_dtypes={"w": "bfloat16"},
+        parallelism=1,
+        tp_size=1,
+        tp_rank=0,
+        ep_size=1,
+        ep_rank=0,
+        bind_ip="127.0.0.1",
+        unroll_grouped_experts=False,
+    )
+    try:
+        assert captured[-1]["auto_h2d"] is True
+        out = rx.receive_weights(sync_uuid=1)
+        assert [n for n, _ in out] == ["w"]
+    finally:
+        rx.shutdown()

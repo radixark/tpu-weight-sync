@@ -32,7 +32,13 @@ def controller_module():
     return raiden_controller
 
 
-def new_weight_synchronizer(tensors: list[list[torch.Tensor]], *, parallelism: int, bind_ip: str):
+def new_weight_synchronizer(
+    tensors: list[list[torch.Tensor]],
+    *,
+    parallelism: int,
+    bind_ip: str,
+    auto_h2d: bool = False,
+):
     from tpu_sync.api.torch.weight_synchronizer import WeightSynchronizer
 
     return WeightSynchronizer(
@@ -42,7 +48,7 @@ def new_weight_synchronizer(tensors: list[list[torch.Tensor]], *, parallelism: i
         listener_port=0,
         bind_ip=bind_ip,
         unsafe_skip_buffer_lock=True,
-        auto_h2d=False,
+        auto_h2d=auto_h2d,
     )
 
 
