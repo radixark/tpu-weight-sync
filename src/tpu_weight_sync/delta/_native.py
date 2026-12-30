@@ -480,6 +480,41 @@ int64_t apply_gap_bp_strided(
 int is_equal_bytes(const uint8_t *a, const uint8_t *b, size_t n) {
     return memcmp(a, b, n) == 0 ? 1 : 0;
 }
+
+uint32_t crc32c_u32(uint32_t init, const uint8_t *data, size_t len) {
+    uint32_t crc = ~init;
+    size_t i = 0;
+#if defined(__x86_64__) && defined(__SSE4_2__)
+    uint64_t crc64 = (uint64_t)crc;
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t v;
+        memcpy(&v, data + i, 8u);
+        crc64 = __builtin_ia32_crc32di(crc64, v);
+    }
+    crc = (uint32_t)crc64;
+    for (; i < len; ++i) {
+        crc = __builtin_ia32_crc32qi(crc, data[i]);
+    }
+#elif defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    for (; i + 8u <= len; i += 8u) {
+        uint64_t v;
+        memcpy(&v, data + i, 8u);
+        crc = __crc32cd(crc, v);
+    }
+    for (; i < len; ++i) {
+        crc = __crc32cb(crc, data[i]);
+    }
+#else
+    for (; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (0x82F63B78u & mask);
+        }
+    }
+#endif
+    return ~crc;
+}
 """
 
 _LIB_LOCK = threading.Lock()
@@ -563,6 +598,8 @@ def _get_c_lib():
             ]
             lib.is_equal_bytes.restype = ctypes.c_int
             lib.is_equal_bytes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            lib.crc32c_u32.restype = ctypes.c_uint32
+            lib.crc32c_u32.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]
             _LIB = lib
             logger.info("[tpu-delta] loaded C gap codec %s", lib._name)
         except (OSError, subprocess.CalledProcessError, AttributeError) as exc:

@@ -47,9 +47,11 @@ from tpu_weight_sync.delta._compat import (
     apply_gap_bp_raw,
     apply_gap_bp_raw_strided,
     apply_gap_byteplane_zstd,
+    crc32c_u32,
     decode_shard_payload,
     decompress_gap_byteplane_zstd,
     encode_shard_header,
+    has_crc32c,
     prewarm_c_codec,
     read_frame,
     stream_id_from_bytes,
@@ -711,6 +713,7 @@ class Receiver:
                         "supports_relay": True,
                         "stream_install": True,
                         "expert_layout": self._expert_layout,
+                        "checksum_algos": ["adler32", "crc32c"] if has_crc32c() else ["adler32"],
                         "data_addr": self._data_addr,
                     },
                     timeout_s=min(30.0, self._transfer_timeout_s),
@@ -1877,11 +1880,26 @@ class Receiver:
         if encoding not in (ENCODING_FULL_RAW, ENCODING_GAP_BP_ZSTD1):
             raise ValueError(f"Unsupported TBD1 shard encoding {encoding} for {name!r}")
 
-        expected_checksum = meta["adler32"]
-        if type(expected_checksum) is not int or not 0 <= expected_checksum <= _MAX_U32:
-            raise ValueError(
-                f"Invalid adler32 checksum {expected_checksum!r} for {name!r}"
-            )
+        if "crc32c" in meta:
+            expected_checksum = meta["crc32c"]
+            if type(expected_checksum) is not int or not 0 <= expected_checksum <= _MAX_U32:
+                raise ValueError(
+                    f"Invalid crc32c checksum {expected_checksum!r} for {name!r}"
+                )
+            if not has_crc32c():
+                raise ValueError(
+                    f"Received crc32c shard for {name!r} without native crc32c codec"
+                )
+            checksum_name = "crc32c"
+            checksum_fn = crc32c_u32
+        else:
+            expected_checksum = meta["adler32"]
+            if type(expected_checksum) is not int or not 0 <= expected_checksum <= _MAX_U32:
+                raise ValueError(
+                    f"Invalid adler32 checksum {expected_checksum!r} for {name!r}"
+                )
+            checksum_name = "adler32"
+            checksum_fn = adler32_u32
 
         mirror_tensor = self._mirror[name]
         dst_preview = (
@@ -1894,10 +1912,10 @@ class Receiver:
             )
 
         t0 = time.perf_counter()
-        actual_checksum = adler32_u32(body)
+        actual_checksum = checksum_fn(body)
         if actual_checksum != expected_checksum:
             raise ValueError(
-                f"Adler-32 checksum mismatch for {name!r}: expected {expected_checksum:#010x}, "
+                f"{checksum_name} checksum mismatch for {name!r}: expected {expected_checksum:#010x}, "
                 f"got {actual_checksum:#010x}"
             )
         t_ver = time.perf_counter()

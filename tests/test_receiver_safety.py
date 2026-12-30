@@ -205,3 +205,53 @@ def test_mode_three_enables_batch_transfer_for_gather_on_tp(monkeypatch):
         for chunk in rx._ws_chunks:
             chunk.ws.shutdown()
         rx._ws_chunks.clear()
+
+
+def test_crc32c_known_vector_and_receiver_negotiation():
+    if not wire.has_crc32c():
+        pytest.skip("native C codec unavailable")
+    # Standard RFC 3720 / iSCSI Castagnoli check vector.
+    assert wire.crc32c_u32(b"123456789") == 0xE3069283
+    assert wire.crc32c_u32(b"") == 0
+    stream = uuid.uuid4().hex
+    with _receiver(stream) as rx:
+        rx.begin_receive(
+            stream_id=stream,
+            base_version=wire.FULL_BASE_VERSION,
+            target_version=1,
+            is_full=True,
+            expected_senders=[0],
+        )
+        for key in "abc":
+            body = bytes([7]) * 8
+            meta = {
+                "name": key,
+                "dtype": "bfloat16",
+                "global_shape": rx.specs[key].global_shape,
+                "slice": None,
+                "encoding": wire.ENCODING_FULL_RAW,
+                "crc32c": wire.crc32c_u32(body),
+            }
+            rx._apply_shard(rx._active_sync, memoryview(wire.encode_shard_payload(meta, body)))
+        rx._record_sender_done(rx._active_sync, memoryview(wire.SYNC_DONE_STRUCT.pack(0, 3)))
+        out = rx.install(stream_id=stream, target_version=1)
+        assert sorted(k for k, _ in out) == ["a", "b", "c"]
+        assert all(torch.all(v.view(torch.uint8) == 7) for _, v in out)
+        # Verify corruption is rejected loudly.
+        rx.begin_receive(
+            stream_id=stream,
+            base_version=1,
+            target_version=2,
+            is_full=False,
+            expected_senders=[0],
+        )
+        bad_meta = {
+            "name": "a",
+            "dtype": "bfloat16",
+            "global_shape": rx.specs["a"].global_shape,
+            "slice": None,
+            "encoding": wire.ENCODING_FULL_RAW,
+            "crc32c": (wire.crc32c_u32(bytes([8]) * 8) ^ 1) & 0xFFFFFFFF,
+        }
+        with pytest.raises(ValueError, match="crc32c checksum mismatch"):
+            rx._apply_shard(rx._active_sync, memoryview(wire.encode_shard_payload(bad_meta, bytes([8]) * 8)))

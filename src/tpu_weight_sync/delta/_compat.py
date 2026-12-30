@@ -75,6 +75,27 @@ def adler32_u32(data: Any) -> int:
     return zlib.adler32(data) & _MAX_U32
 
 
+def has_crc32c() -> bool:
+    """Return True when the native CRC32C checksum helper is available."""
+    lib = _get_c_lib()
+    return lib is not None and hasattr(lib, "crc32c_u32")
+
+
+def crc32c_u32(data: Any) -> int:
+    """Compute hardware-accelerated CRC32C (Castagnoli) without copying contiguous buffers."""
+    lib = _get_c_lib()
+    if lib is None or not hasattr(lib, "crc32c_u32"):
+        raise RuntimeError("Native crc32c_u32 is unavailable; negotiate adler32 instead")
+    if isinstance(data, np.ndarray) and data.dtype == np.uint8 and data.ndim == 1 and data.flags.c_contiguous:
+        arr = data
+    else:
+        arr = np.frombuffer(data, dtype=np.uint8)
+    nbytes = int(arr.size)
+    if nbytes == 0:
+        return 0
+    return int(lib.crc32c_u32(0, ctypes.c_void_p(arr.ctypes.data), nbytes)) & _MAX_U32
+
+
 class _FusedScratchHandle:
     __slots__ = ("_free", "ptr")
 

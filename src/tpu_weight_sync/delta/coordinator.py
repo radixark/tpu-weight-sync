@@ -253,6 +253,17 @@ class _RegistrationServer:
             raise ValueError(f"[tpu-delta] invalid tp_rank={tp_rank} for tp_size={tp_size} in {job_name}")
         if ep_rank >= ep_size:
             raise ValueError(f"[tpu-delta] invalid ep_rank={ep_rank} for ep_size={ep_size} in {job_name}")
+        checksum_algos = body.get("checksum_algos", ["adler32"])
+        if (
+            not isinstance(checksum_algos, list)
+            or not checksum_algos
+            or not all(isinstance(a, str) and a for a in checksum_algos)
+            or "adler32" not in checksum_algos
+        ):
+            raise ValueError(
+                f"[tpu-delta] registration field 'checksum_algos' must be a nonempty string list "
+                f"containing 'adler32', got {checksum_algos!r}"
+            )
         entry = {
             "data_addr": data_addr,
             "tp_rank": tp_rank,
@@ -263,6 +274,7 @@ class _RegistrationServer:
             "supports_relay": supports_relay,
             "stream_install": body.get("stream_install") is True,
             "expert_layout": expert_layout,
+            "checksum_algos": checksum_algos,
         }
         with self._lock:
             existing = self._endpoints[job_name].get(tp_rank)

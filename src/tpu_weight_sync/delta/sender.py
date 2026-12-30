@@ -32,9 +32,11 @@ from tpu_weight_sync.delta._compat import (
     RELAY_HOPS_STRUCT,
     SYNC_DONE_STRUCT,
     adler32_u32,
+    crc32c_u32,
     encode_gap_byteplane_zstd,
     encode_gap_byteplane_zstd_fused_ptr,
     encode_shard_header,
+    has_crc32c,
     is_equal_u8,
     pack_frame_prefix,
     stream_id_to_bytes,
@@ -453,6 +455,7 @@ def _encode_one_task(
     is_full: bool,
     skip_unchanged_copy: bool = False,
     fused_encode: bool = False,
+    use_crc32c: bool = False,
     prof: bool = False,
 ) -> tuple[
     _SliceKey,
@@ -505,16 +508,17 @@ def _encode_one_task(
             if encoding == ENCODING_UNCHANGED:
                 enc_prof = (sl_s, co_s, de_s, zc_s, su_s, 0.0, "unchanged") if prof else None
                 return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, nbytes, enc_prof
+            checksum_fn = crc32c_u32 if use_crc32c else adler32_u32
             if encoding == ENCODING_FULL_RAW:
                 # old_u8 was updated in place to match the new tensor bytes.
-                checksum = adler32_u32(old_u8)
+                checksum = checksum_fn(old_u8)
                 enc_prof = (
                     (sl_s, co_s, de_s, zc_s, su_s, time.perf_counter() - t_after, "full_raw")
                     if prof
                     else None
                 )
                 return (name, src_slice), old_u8, ENCODING_FULL_RAW, None, checksum, nbytes, enc_prof
-            checksum = adler32_u32(body)
+            checksum = checksum_fn(body)
             enc_prof = (
                 (sl_s, co_s, de_s, zc_s, su_s, time.perf_counter() - t_after, "delta") if prof else None
             )
@@ -530,13 +534,14 @@ def _encode_one_task(
                 enc_prof = (0.0, time.perf_counter() - t0, 0.0, 0.0, 0.0, 0.0, "unchanged") if prof else None
                 return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, int(view_u8.size), enc_prof
 
+    checksum_fn = crc32c_u32 if use_crc32c else adler32_u32
     t0 = time.perf_counter() if prof else 0.0
     new_u8 = _slice_to_u8(local_tensor, src_slice)
     t1 = time.perf_counter() if prof else 0.0
     nbytes = int(new_u8.size)
     if is_full or old_u8 is None:
         # Defer FULL_RAW payload framing to _send_shards so peak DRAM avoids duplicating every shard.
-        checksum = adler32_u32(new_u8)
+        checksum = checksum_fn(new_u8)
         enc_prof = (t1 - t0, 0.0, 0.0, 0.0, 0.0, time.perf_counter() - t1, "full_raw") if prof else None
         return (name, src_slice), new_u8, ENCODING_FULL_RAW, None, checksum, nbytes, enc_prof
     encoding, body = encode_gap_byteplane_zstd(old_u8, new_u8, dtype_name=dtype_name, allow_empty_raw=True)
@@ -545,12 +550,12 @@ def _encode_one_task(
         enc_prof = (t1 - t0, t2 - t1, t2 - t1, 0.0, 0.0, 0.0, "unchanged") if prof else None
         return (name, src_slice), old_u8, ENCODING_UNCHANGED, None, 0, nbytes, enc_prof
     if encoding == ENCODING_FULL_RAW:
-        checksum = adler32_u32(new_u8)
+        checksum = checksum_fn(new_u8)
         enc_prof = (
             (t1 - t0, t2 - t1, t2 - t1, 0.0, 0.0, time.perf_counter() - t2, "full_raw") if prof else None
         )
         return (name, src_slice), new_u8, ENCODING_FULL_RAW, None, checksum, nbytes, enc_prof
-    checksum = adler32_u32(body)
+    checksum = checksum_fn(body)
     enc_prof = (t1 - t0, t2 - t1, t2 - t1, 0.0, 0.0, time.perf_counter() - t2, "delta") if prof else None
     return (name, src_slice), new_u8, encoding, body, checksum, nbytes, enc_prof
 
@@ -853,6 +858,9 @@ class Sender:
         done_msg_type = MSG_RELAY_DONE if relay_hops > 0 else MSG_SYNC_DONE
         skip_unchanged_copy = _env_flag("TPU_DELTA_SKIP_UNCHANGED_COPY")
         fused_encode = _env_flag_default("TPU_DELTA_FUSED_ENCODE", True)
+        use_crc32c = has_crc32c() and all(
+            "crc32c" in ep.get("checksum_algos", ("adler32",)) for ep in all_endpoints
+        )
         # Only allow in-place snapshot update when a single encode job reads each (name, src_slice).
         slice_refcounts: dict[_SliceKey, int] = defaultdict(int)
         for _jname, _jdtype, _jgshape, _jtensor, jsrc, _jdst in encode_jobs.values():
@@ -995,6 +1003,7 @@ class Sender:
                         is_full=is_full,
                         skip_unchanged_copy=skip_unchanged_copy,
                         fused_encode=fused_encode and slice_refcounts[(name, src_slice)] == 1,
+                        use_crc32c=use_crc32c,
                         prof=use_prof,
                     )
                     pending[fut] = key
@@ -1040,7 +1049,7 @@ class Sender:
                         "global_shape": gshape,
                         "slice": list(dst_slice) if dst_slice is not None else None,
                         "encoding": encoding,
-                        "adler32": checksum,
+                        ("crc32c" if use_crc32c else "adler32"): checksum,
                     }
                     shard_body: bytes | memoryview = memoryview(new_u8) if body is None else body
                     body_len = shard_body.nbytes if isinstance(shard_body, memoryview) else len(shard_body)
