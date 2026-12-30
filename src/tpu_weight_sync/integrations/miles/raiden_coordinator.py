@@ -128,7 +128,7 @@ class RaidenCoordinator(WeightUpdateCoordinator):
 
     @property
     def poisoned(self) -> bool:
-        """Return whether a transfer timeout or cancellation poisoned this coordinator."""
+        """Return whether a deadline, cancellation or unresolved transfer forbids further syncs."""
         with self._lock:
             return self._poisoned
 
@@ -192,17 +192,20 @@ class RaidenCoordinator(WeightUpdateCoordinator):
                     self._last_completed_cell_hashes = None
             raise
         try:
-            return await future
-        except asyncio.CancelledError:
+            # The transfer's own timeout starts only after synchronous plan construction and dispatch.
+            return await asyncio.wait_for(future, timeout=deadline - time.monotonic())
+        except (asyncio.CancelledError, asyncio.TimeoutError) as error:
             # A running worker thread cannot be interrupted; poison immediately so no later stage
             # proceeds and callers can keep staged buffers and the engine update lock intact.
             not_started = cf_future.cancel() or cf_future.cancelled()
             with self._lock:
                 if not_started:
                     self._in_flight = False
-                elif self._in_flight:
+                elif future.cancelled() or self._in_flight:
                     self._poisoned = True
                     self._last_completed_cell_hashes = None
+            if isinstance(error, asyncio.TimeoutError) and future.cancelled():
+                raise TimeoutError(f"[tpu-sync] publish exceeded its {budget_s:.3g}s deadline") from error
             raise
 
     def close(self) -> None:
@@ -222,7 +225,7 @@ class RaidenCoordinator(WeightUpdateCoordinator):
             raise RuntimeError("[tpu-sync] coordinator is closed")
         if self._poisoned:
             raise RuntimeError(
-                "[tpu-sync] coordinator is poisoned after a transfer timeout or cancellation; "
+                "[tpu-sync] coordinator is poisoned after a deadline, cancellation or unresolved transfer; "
                 "further syncs are disallowed"
             )
 
@@ -331,6 +334,11 @@ class RaidenCoordinator(WeightUpdateCoordinator):
                 f"[tpu-sync] transfer sync#{sync_uuid} timed out after {xfer_timeout_s:.3g}s; "
                 "coordinator is poisoned and no further syncs are allowed"
             ) from exc
+        except BaseException:
+            # One sender RPC may fail while its peers still read trainer buffers. Report UNKNOWN
+            # through the coordinator's poisoned state even after the local worker exits.
+            self._poison()
+            raise
         return reg_s, time.perf_counter() - t_xfer0
 
     def _install_and_finalize(

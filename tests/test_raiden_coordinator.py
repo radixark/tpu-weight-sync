@@ -40,7 +40,8 @@ def _install_fake_tpu_sync(monkeypatch: pytest.MonkeyPatch, *, registered: list[
 
     class _FakeTransfer:
         async def wait(self) -> None:
-            return None
+            if error := state.get("transfer_error"):
+                raise error
 
     class _FakeController:
         def __init__(self, *, port: int) -> None:
@@ -376,6 +377,7 @@ def test_raiden_coordinator_partial_failure_timeout_and_cancel_poison(monkeypatc
     info_spec = UpdatableEngines([e_spec], [2], [0], ["c2"], {"c2": "h2"})
     with pytest.raises(ValueError, match="speculative decoding"):
         asyncio.run(coord.publish(info_spec, payload, weight_version=3))
+    assert not coord.poisoned
 
     # Timeout poisons coordinator.
     mode["transfer"] = "timeout"
@@ -410,6 +412,50 @@ def test_raiden_coordinator_partial_failure_timeout_and_cancel_poison(monkeypatc
     # Malformed payload raises loudly.
     with pytest.raises(KeyError, match="skip_d2h"):
         coord2.can_publish_in_background({"manifest": [], "num_trainer_ranks": 1})
+
+
+def test_publish_deadline_covers_blocked_start_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_miles_coordinator()
+    from miles.ray.rollout.inference_controller import UpdatableEngines
+
+    from tpu_weight_sync.integrations.miles import raiden_coordinator as rc_mod
+
+    _install_fake_tpu_sync(monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")])
+    monkeypatch.setattr(rc_mod.NodeProbeMixin, "_get_node_ip", staticmethod(lambda: "10.0.0.1"))
+    controller = raiden_controller.controller_module().RaidenController
+    start_transfer = controller.start_transfer
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_start(self, **kwargs):
+        started.set()
+        assert release.wait(timeout=5.0)
+        return start_transfer(self, **kwargs)
+
+    monkeypatch.setattr(controller, "start_transfer", _blocked_start)
+    coord = rc_mod.RaidenCoordinator(_coord_args())
+    events: list[tuple] = []
+    info = UpdatableEngines([_FakeEngine("c0", events)], [1], [0], ["c0"], {"c0": "h0"})
+    payload = {"manifest": [["w", [2], "bfloat16"]], "num_trainer_ranks": 1, "skip_d2h": False}
+
+    async def _wait_worker_exit():
+        while coord.in_flight:
+            await asyncio.sleep(0.005)
+
+    async def _scenario():
+        try:
+            with pytest.raises(TimeoutError):
+                await coord.publish(info, payload, weight_version=1, timeout_s=0.5)
+            assert started.is_set() and coord.in_flight and coord.poisoned
+            with pytest.raises(RuntimeError, match="poisoned"):
+                coord.prepare_attempt_context(info, allow_overlap=False)
+        finally:
+            release.set()
+            await asyncio.wait_for(_wait_worker_exit(), timeout=2.0)
+            coord.close()
+        assert not any(event[0] in {"tpu_sync.install", "version", "resume"} for event in events)
+
+    asyncio.run(_scenario())
 
 
 def test_update_weight_tpu_sync_coordinated_and_legacy_modes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -473,15 +519,14 @@ def test_update_weight_tpu_sync_coordinated_and_legacy_modes(monkeypatch: pytest
         ("tpu_sync/d2h_net_s", 0.2),
         ("tpu_sync/engine_install_s", 0.15),
     )
-    proto.complete_coordinated_sync(
+    cold_metrics = proto.complete_coordinated_sync(
         miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.SUCCEEDED, metrics=publish_metrics)
     )
     assert proto.has_pending_sync is False
     assert proto._weights_bound is False
     assert ws.unbind_calls == 1
-    m = proto.pop_metrics()
-    assert m["tpu_sync/d2h_net_s"] == 0.2
-    assert m["tpu_sync/total_transfer_s"] >= 0.5
+    assert cold_metrics["tpu_sync/total_transfer_s"] >= 0.5
+    assert proto.pop_metrics() == {}
 
     # Warm sync (reused signature + d2h_and_unbind=True): calls d2h + unbind before returning.
     proto.set_attempt_context({"controller_address": "10.0.0.1:9000", "d2h_and_unbind": True})
@@ -493,11 +538,14 @@ def test_update_weight_tpu_sync_coordinated_and_legacy_modes(monkeypatch: pytest
     assert proto._weights_bound is False
     payload2 = proto.pop_pending_publish_payload()
     assert payload2["skip_d2h"] is True
-    proto.complete_coordinated_sync(
+    # On a hit train(k + 1) drains step metrics before settle(k).
+    assert proto.pop_metrics() == {}
+    stage_metrics = proto.complete_coordinated_sync(
         miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.SUCCEEDED, metrics=publish_metrics)
     )
-    m2 = proto.pop_metrics()
-    assert "tpu_sync/exposed_s" in m2 and "tpu_sync/total_transfer_s" not in m2
+    assert stage_metrics["tpu_sync/exposed_s"] >= 0
+    assert "tpu_sync/d2h_net_s" not in stage_metrics
+    assert proto.pop_metrics() == {}
 
     # Warm sync where a peer rank reports a changed signature falls back to skip_d2h=False without d2h().
     monkeypatch.setattr(raiden, "_all_ranks_true", lambda _flag: False)
@@ -507,9 +555,10 @@ def test_update_weight_tpu_sync_coordinated_and_legacy_modes(monkeypatch: pytest
     proto.after_base_weights()
     assert ws.d2h_calls == 1
     assert proto.pop_pending_publish_payload()["skip_d2h"] is False
-    proto.complete_coordinated_sync(
+    assert proto.complete_coordinated_sync(
         miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.FAILED)
-    )
+    ) is None
+    assert proto.pop_metrics() == {}
     assert ws.unbind_calls == 3 and proto._weights_bound is False and proto._poisoned is False
     monkeypatch.setattr(raiden, "_all_ranks_true", lambda flag: flag)
 
@@ -574,7 +623,10 @@ def test_delta_protocol_strict_signatures_unchanged() -> None:
     assert wait_params == ["self"]
 
 
-def test_end_to_end_start_update_weights_with_raiden_coordinator(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("transfer_error", [TimeoutError, RuntimeError])
+def test_end_to_end_start_update_weights_with_raiden_coordinator(
+    monkeypatch: pytest.MonkeyPatch, transfer_error: type[Exception]
+) -> None:
     _require_miles_coordinator()
     from miles.backends.training_utils.torch_native import actor as actor_mod
     from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
@@ -602,16 +654,6 @@ def test_end_to_end_start_update_weights_with_raiden_coordinator(monkeypatch: py
         ),
     )
 
-    fail_transfer = {"timeout": False}
-    orig_transfer = rc_mod.RaidenTransferController.transfer
-
-    def _maybe_timeout_transfer(self, **kwargs):
-        if fail_transfer["timeout"]:
-            raise TimeoutError("simulated timeout")
-        return orig_transfer(self, **kwargs)
-
-    monkeypatch.setattr(rc_mod.RaidenTransferController, "transfer", _maybe_timeout_transfer)
-
     args = _coord_args(
         tpu_sync_release_staging_hbm=False,
         tpu_sync_return_after_d2h=True,
@@ -621,6 +663,7 @@ def test_end_to_end_start_update_weights_with_raiden_coordinator(monkeypatch: py
         debug_rollout_only=False,
         ci_test=False,
         start_rollout_id=0,
+        wandb_always_use_train_step=False,
     )
     coord = raiden.UpdateWeightTpuSync.create_coordinator(args)
     proto = raiden.UpdateWeightTpuSync(args)
@@ -702,6 +745,7 @@ def test_end_to_end_start_update_weights_with_raiden_coordinator(monkeypatch: py
             is None
         )
         assert versions == [1] and actor._published_weight_version == 1 and proto._weights_bound is False
+        assert proto.pop_metrics() == {}
 
         # 2. Warm sync returns PendingWeightUpdate (skip_d2h=True, transfer_first) and commits on settle().
         pending = await start_update_weights(
@@ -710,19 +754,32 @@ def test_end_to_end_start_update_weights_with_raiden_coordinator(monkeypatch: py
         assert isinstance(pending, PendingWeightUpdate)
         assert state["synchronizers"][-1].d2h_calls == 1
         assert proto._weights_bound is False
-        await pending.settle()
+        assert proto.pop_metrics() == {}
+        first = await pending.settle()
+        assert first["tpu_sync/exposed_s"] >= 0
+        assert first["tpu_sync/d2h_net_s"] >= 0
         assert versions == [1, 2] and actor._published_weight_version == 2
 
-        # 3. Blocking sync timeout poisons both coordinator and trainer protocol without advancing version.
-        fail_transfer["timeout"] = True
-        with pytest.raises(TimeoutError):
+        # A miss settles the next update before another train() can drain metrics.
+        following = await start_update_weights(
+            args, _AsyncActor(), _RolloutExec(), _Inf(), rollout_id=2, coordinator=coord, allow_overlap=True
+        )
+        second = await following.settle()
+        assert second.keys() == first.keys() and second is not first
+        assert proto.pop_metrics() == {}
+
+        # A failed sender RPC cannot prove peer senders stopped reading the cold sync's buffers.
+        state["transfer_error"] = transfer_error("sender RPC failed")
+        with pytest.raises(transfer_error):
             await start_update_weights(
-                args, _AsyncActor(), _RolloutExec(), _Inf(), rollout_id=2, coordinator=coord, allow_overlap=False
+                args, _AsyncActor(), _RolloutExec(), _Inf(), rollout_id=3, coordinator=coord, allow_overlap=False
             )
+        assert len(state["started_transfers"]) == 4
+        assert not coord.in_flight
         assert coord.poisoned is True
         assert proto._poisoned is True
         assert proto._weights_bound is True
-        assert versions == [1, 2] and actor._published_weight_version == 2 and aborts == 1
+        assert versions == [1, 2, 3] and actor._published_weight_version == 3 and aborts == 1
 
     try:
         asyncio.run(_scenario())

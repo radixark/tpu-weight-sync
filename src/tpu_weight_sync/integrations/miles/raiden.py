@@ -172,7 +172,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         self._d2h_and_unbind = False
         self._has_pending_sync = False
         self._pending_publish_payload: dict[str, Any] | None = None
-        self._last_stage_s: float | None = None
+        self._pending_stage_metrics: dict[str, float] | None = None
         self._poisoned = False
 
     @classmethod
@@ -233,7 +233,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
     def _check_not_poisoned(self) -> None:
         if self._poisoned:
             raise RuntimeError(
-                "[tpu-sync] protocol is poisoned after a transfer timeout or cancellation; "
+                "[tpu-sync] protocol is poisoned after an unresolved transfer; "
                 "further syncs are disallowed"
             )
 
@@ -286,7 +286,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 "complete_coordinated_sync(publish_result), not wait_pending_sync()"
             )
 
-    def complete_coordinated_sync(self, publish_result) -> None:
+    def complete_coordinated_sync(self, publish_result) -> dict[str, float] | None:
         from miles.backends.training_utils.weight_update.protocol import WeightUpdatePublishStatus
 
         if not self._coordinated:
@@ -295,6 +295,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             )
         if not self._has_pending_sync:
             return
+        stage_metrics, self._pending_stage_metrics = self._pending_stage_metrics, None
         status = publish_result.status
         if status is WeightUpdatePublishStatus.UNKNOWN:
             # Keep bound tensors and local references alive so an unresolved background transfer
@@ -304,23 +305,28 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._stage_configured = False
             self._d2h_and_unbind = False
             self._pending_publish_payload = None
-            self._last_stage_s = None
             self._iter_t0 = None
             return
         if status not in (WeightUpdatePublishStatus.SUCCEEDED, WeightUpdatePublishStatus.FAILED):
             raise ValueError(f"[tpu-sync] unexpected publish status: {status!r}")
+        already_unbound = not self._weights_bound
         t0 = time.perf_counter()
         self._unbind_weights()
         unbind_s = time.perf_counter() - t0
         self._has_pending_sync = False
-        stage_s, self._last_stage_s = self._last_stage_s, None
-        if status is WeightUpdatePublishStatus.SUCCEEDED and dist.get_rank() == 0:
+        if status is not WeightUpdatePublishStatus.SUCCEEDED or stage_metrics is None:
+            return None
+        if not already_unbound:
             metrics = dict(publish_result.metrics)
-            self.update_weight_metrics.update(metrics)
-            if stage_s is not None:
-                self.update_weight_metrics["tpu_sync/total_transfer_s"] = (
-                    stage_s + sum(metrics[key] for key in _PUBLISH_IMPL_METRIC_KEYS) + unbind_s
-                )
+            stage_metrics["tpu_sync/total_transfer_s"] = (
+                stage_metrics["tpu_sync/iter_local_s"]
+                + stage_metrics["tpu_sync/bind_s"]
+                + sum(metrics[key] for key in _PUBLISH_IMPL_METRIC_KEYS)
+                + unbind_s
+            )
+        # train(k+1) can drain the trainer log before settle(k). Report both halves
+        # together on the orchestrator, including when there is no subsequent train().
+        return stage_metrics
 
     def connect(
         self,
@@ -359,7 +365,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     "orchestrator coordinator context is missing"
                 )
             self._pending_publish_payload = None
-            self._last_stage_s = None
         self._collected_weights = []
         self._iter_t0 = None
         return True
@@ -478,10 +483,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                 with agree_on_failure_context(context="[tpu-sync] d2h"):
                     _run_d2h(self._synchronizer)
                 t_d2h = time.perf_counter()
-                self._synchronizer.unbind_weights()
-                self._weights_bound = False
-                self._collected_weights.clear()
-                dist.barrier(group=get_gloo_group())
+                with agree_on_failure_context(context="[tpu-sync] unbind weights"):
+                    self._unbind_weights()
                 t_unbind = time.perf_counter()
                 skip_d2h = True
             else:
@@ -504,12 +507,14 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             self._iter_t0 = None
 
         if dist.get_rank() == 0:
+            self._pending_stage_metrics = {
+                "tpu_sync/iter_local_s": t_iter - t0,
+                "tpu_sync/bind_s": t_bind - t_iter,
+            }
             if skip_d2h:
                 exposed_s = t_unbind - t0
-                self.update_weight_metrics.update(
+                self._pending_stage_metrics.update(
                     {
-                        "tpu_sync/iter_local_s": t_iter - t0,
-                        "tpu_sync/bind_s": t_bind - t_iter,
                         "tpu_sync/d2h_s": t_d2h - t_bind,
                         "tpu_sync/unbind_s": t_unbind - t_d2h,
                         "tpu_sync/exposed_s": exposed_s,
@@ -526,13 +531,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     t_unbind - t_d2h,
                 )
             else:
-                self._last_stage_s = t_bind - t0
-                self.update_weight_metrics.update(
-                    {
-                        "tpu_sync/iter_local_s": t_iter - t0,
-                        "tpu_sync/bind_s": t_bind - t_iter,
-                    }
-                )
                 logger.info(
                     "[tpu-sync] staged %d tensors (iter=%.3fs bind=%.3fs)",
                     len(manifest),
