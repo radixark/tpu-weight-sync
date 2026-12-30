@@ -177,11 +177,18 @@ def test_mode_three_enables_batch_transfer_for_gather_on_tp(monkeypatch):
         fake_ws_cls = Mock()
         fake_ws = fake_ws_cls.return_value
         fake_ws.get_host_buffer.side_effect = lambda *_a: torch.zeros(32, dtype=torch.uint8)
+        fake_ws_mod = type("_M", (), {"WeightSynchronizer": fake_ws_cls})
+        fake_bt_pkg = type("_P", (), {"batch_transfer": fake_bt})
+        monkeypatch.setitem(__import__("sys").modules, "tpu_sync", type("_P", (), {}))
+        monkeypatch.setitem(__import__("sys").modules, "tpu_sync.api", type("_P", (), {}))
+        monkeypatch.setitem(__import__("sys").modules, "tpu_sync.api.torch", type("_P", (), {}))
         monkeypatch.setitem(
             __import__("sys").modules,
             "tpu_sync.api.torch.weight_synchronizer",
-            type("_M", (), {"WeightSynchronizer": fake_ws_cls}),
+            fake_ws_mod,
         )
+        monkeypatch.setitem(__import__("sys").modules, "torch_tpu", type("_P", (), {}))
+        monkeypatch.setitem(__import__("sys").modules, "torch_tpu._internal", fake_bt_pkg)
         monkeypatch.setitem(
             __import__("sys").modules,
             "torch_tpu._internal.batch_transfer",
