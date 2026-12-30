@@ -163,10 +163,13 @@ class UpdateWeightIci(WeightTransferProtocol):
     def send_bucket(self, bucket: list[tuple[str, torch.Tensor]]) -> None:
         names = [name for name, _ in bucket]
         pack_error = None
-        payload: list[torch.Tensor] | torch.Tensor | None = None
+        packed: torch.Tensor | None = None
         try:
             if self._dst_slice_ranks or dist.get_rank() == 0:
-                payload = shared_slice.flatten_direct([tensor for _, tensor in bucket])
+                # Pack into one materialized 1D int16 PjRtBuffer: avoids 3D XLA tile-padding
+                # mismatches (e.g., Qwen3.5 conv1d.weight) and torch_tpu CrossHostSendBuffers
+                # segfaults on dtype views.
+                packed = shared_slice.pack([tensor for _, tensor in bucket])
         except Exception as error:  # noqa: BLE001 - agreed across ranks in _finish_load
             pack_error = error
         self._finish_load(pack_error)
@@ -185,8 +188,8 @@ class UpdateWeightIci(WeightTransferProtocol):
             ]
         with timer("ici_send"):
             for dst_slice_rank in self._dst_slice_ranks:
-                shared_slice.send(payload, dst_slice_rank, names=names)
-        self._pending_load = futures, payload
+                shared_slice.send(packed, dst_slice_rank, names=names)
+        self._pending_load = futures, packed
         if not self._streaming:
             self._finish_load()
 

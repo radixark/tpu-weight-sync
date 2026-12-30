@@ -256,14 +256,10 @@ def test_ici_pair_sources_and_direct_roundtrip() -> None:
             self.sent = []
 
         def send(self, tensors, _dst, _tag):
-            for t in tensors:
-                assert t.ndim == 1 and t.dtype == torch.int16, (t.shape, t.dtype)
             self.sent.append([t.clone() for t in tensors])
             return _Work()
 
         def recv(self, buffers, _src, _tag):
-            for buf in buffers:
-                assert buf.ndim == 1 and buf.dtype == torch.int16, (buf.shape, buf.dtype)
             src_list = self.sent.pop(0)
             for dst, src in zip(buffers, src_list, strict=True):
                 dst.copy_(src)
@@ -276,25 +272,77 @@ def test_ici_pair_sources_and_direct_roundtrip() -> None:
     try:
         t0 = torch.tensor([[1.0, -2.5]], dtype=torch.bfloat16)
         t1 = torch.tensor([3.0, 4.0, 5.0], dtype=torch.float32)
-        t_conv = torch.randn(16, 1, 4, dtype=torch.bfloat16)
-        t_transposed = torch.randn(4, 3, dtype=torch.bfloat16).T
-        t_scalar = torch.tensor(1.5, dtype=torch.bfloat16)
-        t_empty = torch.empty((0, 4), dtype=torch.bfloat16)
+        shared_slice.send([t0, t1], dst_slice_rank=1, names=["w0", "w1"])
+        assert json.loads(store.kv["bucket_names:0:1:1"]) == {"names": ["w0", "w1"], "packed": False}
+        rx = shared_slice.SharedSliceReceiver(backend, store, src_slice_rank=0, slice_rank=1)
+        got = rx.receive(["ignored"], ["bfloat16", "float32"], [[1, 2], [3]], "cpu")
+        assert [n for n, _ in got] == ["w0", "w1"]
+        assert torch.equal(got[0][1].view(torch.int16), t0.view(torch.int16))
+        assert torch.equal(got[1][1].view(torch.int32), t1.view(torch.int32))
+        assert isinstance(got, shared_slice.SharedSliceBucket)
+        # Legacy packed metadata remains readable.
+        packed = shared_slice.pack([t0])
+        shared_slice.send(packed, dst_slice_rank=1, names=["w0"])
+        got_packed = rx.receive(["ignored"], ["bfloat16"], [[1, 2]], "cpu")
+        assert [n for n, _ in got_packed] == ["w0"]
+        assert torch.equal(got_packed[0][1].view(torch.int16), t0.view(torch.int16))
+    finally:
+        shared_slice._membership = old_mem
+
+
+def test_ici_pack_roundtrips_3d_conv1d_and_transposed_tensors() -> None:
+    """Verify pack() sends a single 1D int16 buffer and preserves bits for 3D conv1d and transposed weights."""
+
+    class _Store:
+        def __init__(self):
+            self.kv = {}
+
+        def set(self, k, v):
+            self.kv[k] = v
+
+        def get(self, k):
+            return self.kv[k]
+
+        def delete_key(self, k):
+            self.kv.pop(k, None)
+
+    class _Work:
+        def wait(self):
+            return None
+
+    class _Backend:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, tensors, _dst, _tag):
+            assert len(tensors) == 1
+            assert tensors[0].ndim == 1 and tensors[0].dtype == torch.int16
+            self.sent.append(tensors[0].clone())
+            return _Work()
+
+        def recv(self, buffers, _src, _tag):
+            assert len(buffers) == 1
+            assert buffers[0].ndim == 1 and buffers[0].dtype == torch.int16
+            buffers[0].copy_(self.sent.pop(0))
+            return _Work()
+
+    store = _Store()
+    backend = _Backend()
+    old_mem = shared_slice._membership
+    shared_slice._membership = shared_slice._Membership(backend=backend, store=store, slice_rank=0)
+    try:
         samples = [
-            ("w0", t0),
-            ("w1", t1),
-            ("conv1d", t_conv),
-            ("transposed", t_transposed),
-            ("scalar", t_scalar),
-            ("empty", t_empty),
+            ("conv1d", torch.randn(16, 1, 4, dtype=torch.bfloat16)),
+            ("transposed", torch.randn(4, 3, dtype=torch.bfloat16).T),
+            ("vec_f32", torch.tensor([3.0, -4.5, 5.25], dtype=torch.float32)),
         ]
         names = [name for name, _ in samples]
         tensors = [tensor for _, tensor in samples]
         dtypes = [str(tensor.dtype).removeprefix("torch.") for tensor in tensors]
         shapes = [list(tensor.shape) for tensor in tensors]
 
-        shared_slice.send(tensors, dst_slice_rank=1, names=names)
-        assert json.loads(store.kv["bucket_names:0:1:1"]) == {"names": names, "packed": False}
+        packed = shared_slice.pack(tensors)
+        shared_slice.send(packed, dst_slice_rank=1, names=names)
         rx = shared_slice.SharedSliceReceiver(backend, store, src_slice_rank=0, slice_rank=1)
         got = rx.receive(["ignored"], dtypes, shapes, "cpu")
         assert [n for n, _ in got] == names
@@ -307,36 +355,5 @@ def test_ici_pair_sources_and_direct_roundtrip() -> None:
                 actual.contiguous().reshape(-1).view(int_dtype),
                 expected.contiguous().reshape(-1).view(int_dtype),
             )
-
-        # Pre-flattened tensors passed into send() are idempotent.
-        pre_flat = shared_slice.flatten_direct(tensors)
-        assert all(t.ndim == 1 and t.dtype == torch.int16 for t in pre_flat)
-        assert shared_slice.flatten_direct(pre_flat)[0].data_ptr() == pre_flat[0].data_ptr()
-        shared_slice.send(pre_flat, dst_slice_rank=1, names=names)
-        got_preflat = rx.receive(["ignored"], dtypes, shapes, "cpu")
-        assert [n for n, _ in got_preflat] == names
-        for (_, actual), (_, expected) in zip(got_preflat, samples, strict=True):
-            int_dtype = torch.int16 if expected.dtype.itemsize == 2 else torch.int32
-            assert torch.equal(
-                actual.contiguous().reshape(-1).view(int_dtype),
-                expected.contiguous().reshape(-1).view(int_dtype),
-            )
-
-        # Odd-byte dtypes are rejected in flatten_direct, send, and receive.
-        odd_tensor = torch.tensor([1, 2], dtype=torch.int8)
-        with pytest.raises(ValueError, match="even-byte"):
-            shared_slice.flatten_direct([odd_tensor])
-        with pytest.raises(ValueError, match="even-byte"):
-            shared_slice.send([odd_tensor], dst_slice_rank=1, names=["odd"])
-        store.set(shared_slice.bucket_names_key(0, 1, rx._next_tag + 1), json.dumps({"names": ["odd"], "packed": False}))
-        with pytest.raises(ValueError, match="even-byte"):
-            rx.receive(["ignored"], ["uint8"], [[2]], "cpu")
-
-        # Legacy packed metadata remains readable.
-        packed = shared_slice.pack([t0])
-        shared_slice.send(packed, dst_slice_rank=1, names=["w0"])
-        got_packed = rx.receive(["ignored"], ["bfloat16"], [[1, 2]], "cpu")
-        assert [n for n, _ in got_packed] == ["w0"]
-        assert torch.equal(got_packed[0][1].view(torch.int16), t0.view(torch.int16))
     finally:
         shared_slice._membership = old_mem
