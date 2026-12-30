@@ -174,22 +174,25 @@ def test_raiden_auto_h2d_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
             return None
 
     fake_ws_mod = types.SimpleNamespace(WeightSynchronizer=_FakeWS)
-    monkeypatch.setitem(sys.modules, "tpu_sync.api.torch.weight_synchronizer", fake_ws_mod)
-    controller.new_weight_synchronizer([[torch.zeros(2)]], parallelism=1, bind_ip="127.0.0.1")
-    assert captured[-1]["auto_h2d"] is False
-
     fake_ctrl = Mock()
     fake_pb2 = types.SimpleNamespace(VariableMetadataProto=lambda **kw: kw)
     fake_rpc = types.SimpleNamespace(
         RaidenControllerClientFacade=lambda *_a, **_kw: fake_ctrl,
     )
+    fake_common = types.SimpleNamespace(RaidenId=lambda **kw: kw)
+    fake_torch_api = types.SimpleNamespace(weight_synchronizer=fake_ws_mod)
+    fake_api = types.SimpleNamespace(common=fake_common, torch=fake_torch_api)
+    fake_rpc_pkg = types.SimpleNamespace(raiden_controller=fake_rpc, raiden_service_pb2=fake_pb2)
+    monkeypatch.setitem(sys.modules, "tpu_sync", types.SimpleNamespace(api=fake_api, rpc=fake_rpc_pkg))
+    monkeypatch.setitem(sys.modules, "tpu_sync.api", fake_api)
+    monkeypatch.setitem(sys.modules, "tpu_sync.api.common", fake_common)
+    monkeypatch.setitem(sys.modules, "tpu_sync.api.torch", fake_torch_api)
+    monkeypatch.setitem(sys.modules, "tpu_sync.api.torch.weight_synchronizer", fake_ws_mod)
+    monkeypatch.setitem(sys.modules, "tpu_sync.rpc", fake_rpc_pkg)
     monkeypatch.setitem(sys.modules, "tpu_sync.rpc.raiden_controller", fake_rpc)
     monkeypatch.setitem(sys.modules, "tpu_sync.rpc.raiden_service_pb2", fake_pb2)
-    monkeypatch.setitem(
-        sys.modules,
-        "tpu_sync.api.common",
-        types.SimpleNamespace(RaidenId=lambda **kw: kw),
-    )
+    controller.new_weight_synchronizer([[torch.zeros(2)]], parallelism=1, bind_ip="127.0.0.1")
+    assert captured[-1]["auto_h2d"] is False
     rx = receiver.TpuSyncReceiver(
         device=torch.device("cpu"),
         controller_address="127.0.0.1:9999",

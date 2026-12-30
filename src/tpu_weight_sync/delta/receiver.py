@@ -1240,7 +1240,7 @@ class Receiver:
                 elif self._batch_transfer is not None:
                     phys_words = phys_by_words[num_words]
                     raw_buf = torch.zeros(
-                        phys_words, dtype=torch.int32, device="cpu", pin_memory=True
+                        phys_words, dtype=torch.int32, device="cpu", pin_memory=use_pinned
                     )
                 else:
                     mirrors[name] = torch.zeros(
