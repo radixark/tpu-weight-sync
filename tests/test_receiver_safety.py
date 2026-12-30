@@ -157,3 +157,44 @@ def test_target_fence_survives_invalidation(registered):
             replacement = uuid.uuid4().hex
             _stage(rx, replacement, "abc")
             assert len(rx.install(stream_id=replacement, target_version=1)) == 3
+
+
+def test_mode_three_enables_batch_transfer_for_gather_on_tp(monkeypatch):
+    from tpu_weight_sync.delta import receiver as rx_mod
+
+    stream = uuid.uuid4().hex
+    with _receiver(stream, agree=lambda *_a, **_kw: []) as rx:
+        specs = {
+            "local": ReceiveSpec("local", [4, 4], [4, 4], torch.bfloat16, gather_on_tp=False),
+            "gathered": ReceiveSpec("gathered", [8, 4], [4, 4], torch.bfloat16, gather_on_tp=True),
+        }
+        rx._specs = specs
+        rx._raw_h2d_mode = 3
+        monkeypatch.setattr(rx, "_selftest_ws3d", lambda *_a, **_kw: None)
+        monkeypatch.setattr(rx, "_selftest_batch_transfer", lambda *_a, **_kw: None)
+        monkeypatch.setattr(rx, "_query_phys_words", lambda n: n)
+        fake_bt = Mock()
+        fake_ws_cls = Mock()
+        fake_ws = fake_ws_cls.return_value
+        fake_ws.get_host_buffer.side_effect = lambda *_a: torch.zeros(32, dtype=torch.uint8)
+        monkeypatch.setitem(
+            __import__("sys").modules,
+            "tpu_sync.api.torch.weight_synchronizer",
+            type("_M", (), {"WeightSynchronizer": fake_ws_cls}),
+        )
+        monkeypatch.setitem(
+            __import__("sys").modules,
+            "torch_tpu._internal.batch_transfer",
+            fake_bt,
+        )
+        mirrors = rx._init_ws3d_mirrors(["local", "gathered"], use_pinned=False)
+        assert rx._raw_h2d_mode == 3
+        assert rx._batch_transfer is fake_bt
+        assert "gathered" in rx._mirror_raw
+        assert "local" in rx._ws_name_set
+        assert set(mirrors) == {"local", "gathered"}
+        assert rx_mod._is_raw_eligible(specs["gathered"])
+        fake_ws.shutdown.assert_not_called()
+        for chunk in rx._ws_chunks:
+            chunk.ws.shutdown()
+        rx._ws_chunks.clear()

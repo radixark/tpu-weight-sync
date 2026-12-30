@@ -1020,8 +1020,11 @@ class Receiver:
             self._specs[n].dtype for n in (*small_candidates, *large_candidates)
         }
         if not eligible_dtypes:
-            self._raw_h2d_mode = 0
             self._ws_fallback_count = ineligible_local
+            if any(self._specs[n].gather_on_tp for n in plain_names):
+                self._raw_h2d_mode = 1
+                return self._init_batch_transfer_mirrors(names, use_pinned=use_pinned)
+            self._raw_h2d_mode = 0
             return self._alloc_plain_mirrors(names, use_pinned=use_pinned)
 
         self._selftest_ws3d(WeightSynchronizer, eligible_dtypes)
@@ -1129,11 +1132,128 @@ class Receiver:
                 pin_memory=use_pinned,
             )
 
+        gather_plain = [n for n in plain_names if self._specs[n].gather_on_tp]
+        if gather_plain:
+            bt_mirrors = self._init_batch_transfer_mirrors(
+                gather_plain, use_pinned=use_pinned, preserve_mode=True
+            )
+            mirrors.update(bt_mirrors)
+
         self._ws_chunks = ws_chunks
         self._ws_names = ws_names
         self._ws_name_set = set(ws_names)
         self._ws_total_bytes = ws_total_bytes
         self._ws_fallback_count = ineligible_local + chunk_fallback_count
+        return mirrors
+
+    def _init_batch_transfer_mirrors(
+        self,
+        names: list[str],
+        *,
+        use_pinned: bool,
+        preserve_mode: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        eligible_dtypes = {
+            self._specs[name].dtype
+            for name in names
+            if _is_raw_eligible(self._specs[name])
+        }
+        if not eligible_dtypes:
+            if not preserve_mode:
+                self._raw_h2d_mode = 0
+            return self._alloc_plain_mirrors(names, use_pinned=use_pinned)
+
+        bt: Any = None
+        try:
+            from torch_tpu._internal import batch_transfer as bt_mod
+
+            self._selftest_batch_transfer(bt_mod, eligible_dtypes)
+            bt = bt_mod
+        except BaseException as exc:
+            logger.warning(
+                "[tpu-delta] TPU_DELTA_RAW_H2D=%d batch_transfer_h2d init/self-test failed (%s); "
+                "falling back to .to()",
+                self._raw_h2d_mode,
+                exc,
+                exc_info=True,
+            )
+            if preserve_mode:
+                return self._alloc_plain_mirrors(names, use_pinned=use_pinned)
+            if self._raw_h2d_mode == 1:
+                self._raw_h2d_mode = 0
+                return self._alloc_plain_mirrors(names, use_pinned=use_pinned)
+
+        phys_by_words: dict[int, int] = {}
+        unique_words = sorted(
+            {
+                int(torch.Size(self._specs[name].local_shape).numel())
+                * self._specs[name].dtype.itemsize
+                // 4
+                for name in names
+                if _is_raw_eligible(self._specs[name])
+            }
+        )
+        for num_words in unique_words:
+            try:
+                phys_by_words[num_words] = self._query_phys_words(num_words)
+            except BaseException as exc:  # noqa: BLE001 — skip only unsupported shapes
+                logger.warning(
+                    "[tpu-delta] raw H2D layout query failed for num_words=%d (%s); using .to() for that size",
+                    num_words,
+                    exc,
+                )
+
+        ws_raw_bufs: dict[str, torch.Tensor] | None = None
+        if not preserve_mode and self._raw_h2d_mode == 2:
+            try:
+                ws_raw_bufs = self._init_weight_synchronizer(names, phys_by_words)
+                if ws_raw_bufs is None:
+                    self._raw_h2d_mode = 1 if bt is not None else 0
+            except BaseException as exc:
+                fallback_mode = 1 if bt is not None else 0
+                logger.warning(
+                    "[tpu-delta] TPU_DELTA_RAW_H2D=2 WeightSynchronizer init/self-test failed (%s); "
+                    "falling back to mode %d",
+                    exc,
+                    fallback_mode,
+                    exc_info=True,
+                )
+                self._raw_h2d_mode = fallback_mode
+                ws_raw_bufs = None
+
+        if not preserve_mode and self._raw_h2d_mode == 1 and bt is None:
+            self._raw_h2d_mode = 0
+        self._batch_transfer = bt if (preserve_mode or self._raw_h2d_mode in (1, 2)) else None
+
+        mirrors: dict[str, torch.Tensor] = {}
+        for name in names:
+            spec = self._specs[name]
+            nbytes = int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
+            num_words = nbytes // 4
+            if (
+                (preserve_mode and self._batch_transfer is not None or self._raw_h2d_mode in (1, 2))
+                and _is_raw_eligible(spec)
+                and num_words in phys_by_words
+            ):
+                if ws_raw_bufs is not None and name in ws_raw_bufs:
+                    raw_buf = ws_raw_bufs[name]
+                elif self._batch_transfer is not None:
+                    phys_words = phys_by_words[num_words]
+                    raw_buf = torch.zeros(
+                        phys_words, dtype=torch.int32, device="cpu", pin_memory=True
+                    )
+                else:
+                    mirrors[name] = torch.zeros(
+                        spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
+                    )
+                    continue
+                self._mirror_raw[name] = raw_buf
+                self._mirror_num_words[name] = num_words
+                mirrors[name] = raw_buf[:num_words].view(spec.dtype).view(spec.local_shape)
+            else:
+                mirrors[name] = torch.zeros(
+                    spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
+                )
         return mirrors
 
     def _init_mirrors(
@@ -1165,121 +1285,7 @@ class Receiver:
                 self._raw_h2d_mode = 0
                 return self._alloc_plain_mirrors(names, use_pinned=use_pinned)
 
-        eligible_dtypes = {
-            self._specs[name].dtype
-            for name in names
-            if _is_raw_eligible(self._specs[name])
-        }
-        if not eligible_dtypes:
-            self._raw_h2d_mode = 0
-            return {
-                name: torch.zeros(
-                    self._specs[name].local_shape,
-                    dtype=self._specs[name].dtype,
-                    device="cpu",
-                    pin_memory=use_pinned,
-                )
-                for name in names
-            }
-
-        bt: Any = None
-        try:
-            from torch_tpu._internal import batch_transfer as bt_mod
-
-            self._selftest_batch_transfer(bt_mod, eligible_dtypes)
-            bt = bt_mod
-        except BaseException as exc:
-            logger.warning(
-                "[tpu-delta] TPU_DELTA_RAW_H2D=%d batch_transfer_h2d init/self-test failed (%s); "
-                "falling back to .to()",
-                self._raw_h2d_mode,
-                exc,
-                exc_info=True,
-            )
-            if self._raw_h2d_mode == 1:
-                self._raw_h2d_mode = 0
-                return {
-                    name: torch.zeros(
-                        self._specs[name].local_shape,
-                        dtype=self._specs[name].dtype,
-                        device="cpu",
-                        pin_memory=use_pinned,
-                    )
-                    for name in names
-                }
-
-        phys_by_words: dict[int, int] = {}
-        unique_words = sorted(
-            {
-                int(torch.Size(self._specs[name].local_shape).numel())
-                * self._specs[name].dtype.itemsize
-                // 4
-                for name in names
-                if _is_raw_eligible(self._specs[name])
-            }
-        )
-        for num_words in unique_words:
-            try:
-                phys_by_words[num_words] = self._query_phys_words(num_words)
-            except BaseException as exc:  # noqa: BLE001 — skip only unsupported shapes
-                logger.warning(
-                    "[tpu-delta] raw H2D layout query failed for num_words=%d (%s); using .to() for that size",
-                    num_words,
-                    exc,
-                )
-
-        ws_raw_bufs: dict[str, torch.Tensor] | None = None
-        if self._raw_h2d_mode == 2:
-            try:
-                ws_raw_bufs = self._init_weight_synchronizer(names, phys_by_words)
-                if ws_raw_bufs is None:
-                    self._raw_h2d_mode = 1 if bt is not None else 0
-            except BaseException as exc:
-                fallback_mode = 1 if bt is not None else 0
-                logger.warning(
-                    "[tpu-delta] TPU_DELTA_RAW_H2D=2 WeightSynchronizer init/self-test failed (%s); "
-                    "falling back to mode %d",
-                    exc,
-                    fallback_mode,
-                    exc_info=True,
-                )
-                self._raw_h2d_mode = fallback_mode
-                ws_raw_bufs = None
-
-        if self._raw_h2d_mode == 1 and bt is None:
-            self._raw_h2d_mode = 0
-        self._batch_transfer = bt if self._raw_h2d_mode in (1, 2) else None
-
-        mirrors: dict[str, torch.Tensor] = {}
-        for name in names:
-            spec = self._specs[name]
-            nbytes = int(torch.Size(spec.local_shape).numel()) * spec.dtype.itemsize
-            num_words = nbytes // 4
-            if (
-                self._raw_h2d_mode in (1, 2)
-                and _is_raw_eligible(spec)
-                and num_words in phys_by_words
-            ):
-                if ws_raw_bufs is not None and name in ws_raw_bufs:
-                    raw_buf = ws_raw_bufs[name]
-                elif self._batch_transfer is not None:
-                    phys_words = phys_by_words[num_words]
-                    raw_buf = torch.zeros(
-                        phys_words, dtype=torch.int32, device="cpu", pin_memory=True
-                    )
-                else:
-                    mirrors[name] = torch.zeros(
-                        spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
-                    )
-                    continue
-                self._mirror_raw[name] = raw_buf
-                self._mirror_num_words[name] = num_words
-                mirrors[name] = raw_buf[:num_words].view(spec.dtype).view(spec.local_shape)
-            else:
-                mirrors[name] = torch.zeros(
-                    spec.local_shape, dtype=spec.dtype, device="cpu", pin_memory=use_pinned
-                )
-        return mirrors
+        return self._init_batch_transfer_mirrors(names, use_pinned=use_pinned)
 
     @property
     def specs(self) -> Mapping[str, ReceiveSpec]:
@@ -2276,7 +2282,7 @@ class Receiver:
         raw_by_words: dict[int, list[str]] = {}
         fb_names: list[str] = []
         bt = self._batch_transfer
-        use_raw = bt is not None and self._raw_h2d_mode in (1, 2)
+        use_raw = bt is not None and self._raw_h2d_mode in (1, 2, 3)
         alloc_error: BaseException | None = None
         try:
             batch_candidates: dict[torch.dtype, list[str]] = {}
