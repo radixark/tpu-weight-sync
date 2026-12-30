@@ -268,13 +268,30 @@ def post_sources(source_of: dict[int, int]) -> None:
         _membership.store.set(source_rank_key(dst_slice_rank), str(src_slice_rank))
 
 
+def flatten_direct(tensors: list[torch.Tensor]) -> list[torch.Tensor]:
+    """View tensors as contiguous 1D ``int16`` buffers for direct ``CopyToRemoteDevice``.
+
+    Flattening to 1D ``int16`` avoids XLA tile-padding mismatches on 3D+ weights (e.g., ``conv1d``)
+    and silent physical-layout mismatches between sender and receiver while avoiding ``pack()`` copies.
+    """
+    flat: list[torch.Tensor] = []
+    for tensor in tensors:
+        if tensor.dtype.itemsize % 2 != 0:
+            raise ValueError(f"cannot send {tensor.dtype} over direct ICI (requires even-byte dtype)")
+        if tensor.ndim == 1 and tensor.dtype == torch.int16 and tensor.is_contiguous():
+            flat.append(tensor.detach())
+        else:
+            flat.append(tensor.detach().contiguous().reshape(-1).view(torch.int16))
+    return flat
+
+
 def send(
     payload: torch.Tensor | list[torch.Tensor],
     dst_slice_rank: int,
     *,
     names: list[str],
 ) -> None:
-    """Send either a packed ``int16`` buffer or a direct list of tensors."""
+    """Send either a packed ``int16`` buffer or a direct list of 1D ``int16``-viewed tensors."""
     assert _membership is not None, "shared slice is not joined"
     tag = _membership.next_tags[dst_slice_rank] = _membership.next_tags.get(dst_slice_rank, 0) + 1
     key = bucket_names_key(_membership.slice_rank, dst_slice_rank, tag)
@@ -285,8 +302,9 @@ def send(
         tensors = list(payload)
         if len(tensors) != len(names):
             raise ValueError(f"expected {len(names)} tensors for direct ICI send, got {len(tensors)}")
+        flat = flatten_direct(tensors)
         _membership.store.set(key, json.dumps({"names": names, "packed": False}))
-        _membership.backend.send(tensors, dst_slice_rank, tag).wait()
+        _membership.backend.send(flat, dst_slice_rank, tag).wait()
 
 
 class SharedSliceBucket(list[tuple[str, torch.Tensor]]):
@@ -331,15 +349,23 @@ class SharedSliceReceiver:
         if isinstance(raw_meta, dict) and raw_meta.get("packed") is False:
             own_names = raw_meta["names"]
             assert len(own_names) == len(shapes), (len(own_names), len(shapes))
+            for dtype in resolved_dtypes:
+                if dtype.itemsize % 2 != 0:
+                    raise ValueError(f"cannot receive {dtype} over direct ICI (requires even-byte dtype)")
             buffers = [
-                torch.empty(shape, dtype=dtype, device=device)
+                torch.empty((math.prod(shape) * dtype.itemsize // 2,), dtype=torch.int16, device=device)
                 for shape, dtype in zip(shapes, resolved_dtypes, strict=True)
             ]
             self._backend.recv(buffers, self._src_slice_rank, self._next_tag).wait()
-            if buffers:
-                # wait() returns once buffers are announced, not once bytes land; read 1 element to fence.
-                buffers[-1].view(-1)[:1].cpu()
-            return SharedSliceBucket(zip(own_names, buffers, strict=True))
+            for buf in reversed(buffers):
+                if buf.numel() > 0:
+                    # wait() returns once buffers are announced, not once bytes land; read 1 element to fence.
+                    buf[:1].cpu()
+                    break
+            return SharedSliceBucket(
+                (name, buf.view(dtype).view(shape))
+                for name, buf, dtype, shape in zip(own_names, buffers, resolved_dtypes, shapes, strict=True)
+            )
         own_names = raw_meta
         numels = [math.prod(shape) for shape in shapes]
         regions = packed_regions(numels, resolved_dtypes)

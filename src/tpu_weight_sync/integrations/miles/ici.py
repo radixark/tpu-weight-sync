@@ -166,11 +166,7 @@ class UpdateWeightIci(WeightTransferProtocol):
         payload: list[torch.Tensor] | torch.Tensor | None = None
         try:
             if self._dst_slice_ranks or dist.get_rank() == 0:
-                tensors = [tensor for _, tensor in bucket]
-                if any(tensor.dtype.itemsize % 2 != 0 for tensor in tensors):
-                    raise ValueError("ICI weight transfer requires even-byte tensor dtypes")
-                # Direct multi-tensor send avoids pack() copies and padding without libtpu small-send overhead.
-                payload = [tensor.detach().contiguous() for tensor in tensors]
+                payload = shared_slice.flatten_direct([tensor for _, tensor in bucket])
         except Exception as error:  # noqa: BLE001 - agreed across ranks in _finish_load
             pack_error = error
         self._finish_load(pack_error)
