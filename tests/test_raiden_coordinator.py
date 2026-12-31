@@ -611,6 +611,26 @@ def test_update_weight_tpu_sync_coordinated_and_legacy_modes(monkeypatch: pytest
     legacy._controller.stop()
 
 
+@pytest.mark.parametrize("release_staging_hbm", [True, False])
+def test_return_after_d2h_rejects_in_place_pause(release_staging_hbm: bool) -> None:
+    _require_miles_coordinator()
+    from tpu_weight_sync.integrations.miles.raiden import UpdateWeightTpuSync
+
+    def validate(*, return_after_d2h: bool, pause_mode: str) -> None:
+        UpdateWeightTpuSync.validate_args(
+            _coord_args(
+                tpu_sync_return_after_d2h=return_after_d2h,
+                tpu_sync_release_staging_hbm=release_staging_hbm,
+                pause_generation_mode=pause_mode,
+            )
+        )
+
+    with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
+        validate(return_after_d2h=True, pause_mode="in_place")
+    validate(return_after_d2h=True, pause_mode="retract")
+    validate(return_after_d2h=False, pause_mode="in_place")
+
+
 def test_delta_protocol_strict_signatures_unchanged() -> None:
     _require_miles_coordinator()
     pytest.importorskip("zstandard")
