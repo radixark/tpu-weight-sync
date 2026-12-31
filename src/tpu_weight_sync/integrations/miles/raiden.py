@@ -319,9 +319,11 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             raise ValueError(f"[tpu-sync] unexpected publish status: {status!r}")
         already_unbound = not self._weights_bound
         t0 = time.perf_counter()
-        self._unbind_weights()
+        try:
+            self._unbind_weights()
+        finally:
+            self._has_pending_sync = False
         unbind_s = time.perf_counter() - t0
-        self._has_pending_sync = False
         if status is not WeightUpdatePublishStatus.SUCCEEDED or stage_metrics is None:
             return None
         if not already_unbound:
@@ -482,12 +484,13 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
 
             with agree_on_failure_context(context="[tpu-sync] bind weights"):
                 reused_signature = self._bind(local_weights)
-            t_bind = time.perf_counter()
 
+            do_d2h_and_unbind = _all_ranks_true(self._d2h_and_unbind and reused_signature)
+            t_bind = time.perf_counter()
             skip_d2h = False
             t_d2h = t_bind
             t_unbind = t_bind
-            if self._d2h_and_unbind and _all_ranks_true(reused_signature):
+            if do_d2h_and_unbind:
                 with agree_on_failure_context(context="[tpu-sync] d2h"):
                     _run_d2h(self._synchronizer)
                 t_d2h = time.perf_counter()
@@ -495,9 +498,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
                     self._unbind_weights()
                 t_unbind = time.perf_counter()
                 skip_d2h = True
-            else:
-                dist.barrier(group=get_gloo_group())
-                t_bind = time.perf_counter()
 
             self._pending_publish_payload = {
                 "manifest": manifest,

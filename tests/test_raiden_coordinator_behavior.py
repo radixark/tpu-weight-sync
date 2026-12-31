@@ -153,7 +153,7 @@ def _args(**overrides) -> Namespace:
         fully_async=True,
         colocate=False,
         enable_mtp_training=False,
-        pause_generation_mode="in_place",
+        pause_generation_mode="retract",
         update_weight_engine_request_timeout=30.0,
         update_weights_timeout=120.0,
         ft_components=(),
@@ -247,7 +247,8 @@ async def test_lazy_start_dedicated_thread_and_blocking_session_order() -> None:
             "tpu_sync/finalize_s",
         }
         assert events == [
-            "pause:cell-0:in_place",
+            "pause:cell-0:retract",
+            "flush:cell-0",
             "begin:cell-0:target:True",
             "tpu_sync.init_receiver:cell-0",
             "transfer_start",
@@ -266,7 +267,8 @@ async def test_lazy_start_dedicated_thread_and_blocking_session_order() -> None:
         out2 = await coord.publish(_info([eng]), _staged(), weight_version=2)
         assert (out2.status.value, out2.failed_cell_ids) == ("succeeded", ())
         assert events == [
-            "pause:cell-0:in_place",
+            "pause:cell-0:retract",
+            "flush:cell-0",
             "begin:cell-0:target:True",
             "tpu_sync.prepare_receive:cell-0",
             "transfer_start",
@@ -604,14 +606,15 @@ async def test_skip_d2h_transfer_first_ordering_when_keeping_staging_hbm() -> No
             # Blocking sync #2 stays pause-first even when release_staging_hbm=False.
             events.clear()
             await coord.publish(info, _staged(skip_d2h=False), weight_version=2)
-            assert events.index("pause:cell-0:in_place") < events.index("transfer_start")
+            assert events.index("pause:cell-0:retract") < events.index("transfer_start")
 
             # Overlapped sync #3 transfers before pausing engines.
             events.clear()
             await coord.publish(info, _staged(skip_d2h=True), weight_version=3)
             assert events == [
                 "transfer_start",
-                "pause:cell-0:in_place",
+                "pause:cell-0:retract",
+                "flush:cell-0",
                 "begin:cell-0:target:True",
                 "tpu_sync.install:cell-0",
                 "end:cell-0",
@@ -705,7 +708,8 @@ async def test_overlapped_sync_pauses_before_the_transfer_when_staging_is_releas
             events.clear()
             await coord.publish(info, _staged(skip_d2h=True), weight_version=2)
         assert events == [
-            "pause:cell-0:in_place",
+            "pause:cell-0:retract",
+            "flush:cell-0",
             "begin:cell-0:target:True",
             "tpu_sync.prepare_receive:cell-0",
             "transfer_start",

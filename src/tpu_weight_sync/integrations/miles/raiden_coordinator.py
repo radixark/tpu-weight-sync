@@ -216,9 +216,14 @@ class RaidenCoordinator(WeightUpdateCoordinator):
             self._closed = True
             controller, self._controller = self._controller, None
             wait = not self._poisoned and not self._in_flight
+        # Serialize controller.stop() onto the single-worker executor so it runs strictly
+        # after any in-flight publish finishes instead of racing server.stop() against an
+        # active RPC call (we do not rely on server.stop() to unblock a hung call).
+        # Omit cancel_futures=True so the queued stop task is not dropped; when poisoned or
+        # still in flight, wait=False returns immediately without blocking teardown.
         if controller is not None:
-            controller.stop()
-        self._executor.shutdown(wait=wait, cancel_futures=True)
+            self._executor.submit(controller.stop)
+        self._executor.shutdown(wait=wait)
 
     def _check_usable_locked(self) -> None:
         if self._closed:
@@ -395,9 +400,11 @@ class RaidenCoordinator(WeightUpdateCoordinator):
             raise RuntimeError("[tpu-sync] no healthy rollout engines available for weight sync")
         active_updaters = [u for u in all_updaters if u.cell_id not in info.kv_offloaded_cell_ids]
         skip_d2h = staged.skip_d2h
+        with self._lock:
+            last_completed_cell_hashes = self._last_completed_cell_hashes
         plan_matches = (
             self._registered_manifest == staged.manifest
-            and self._last_completed_cell_hashes == info.snapshot_cell_id_to_hashes
+            and last_completed_cell_hashes == info.snapshot_cell_id_to_hashes
         )
         if skip_d2h and not plan_matches:
             raise RuntimeError(

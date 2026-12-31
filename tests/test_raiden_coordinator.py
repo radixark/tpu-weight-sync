@@ -8,6 +8,7 @@ import inspect
 import json
 import sys
 import threading
+import time
 import types
 from argparse import Namespace
 from contextlib import nullcontext
@@ -161,6 +162,17 @@ def test_raiden_transfer_controller_skip_d2h_and_stop(monkeypatch: pytest.Monkey
     ctrl.stop()
     ctrl.stop()
     assert state["stopped"] == 1
+    with pytest.raises(RuntimeError, match="stopped"):
+        ctrl.wait_registered(src_ranks=1, dst_units_by_cell={"c0": 2}, timeout_s=1.0)
+    with pytest.raises(RuntimeError, match="stopped"):
+        ctrl.transfer(
+            src_ranks=1,
+            dst_units_by_cell={"c0": 2},
+            sync_uuid=3,
+            parallelism=4,
+            group_size=8,
+            timeout_s=1.0,
+        )
 
 
 def test_miles_integration_lazy_exports_raiden_coordinator() -> None:
@@ -655,7 +667,9 @@ def test_end_to_end_start_update_weights_with_raiden_coordinator(
 
     from tpu_weight_sync.integrations.miles import raiden, raiden_coordinator as rc_mod
 
-    state = _install_fake_tpu_sync(monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")])
+    state = _install_fake_tpu_sync(
+        monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")]
+    )
     monkeypatch.setattr(actor_mod, "print_memory", lambda *_a, **_kw: None)
     monkeypatch.setattr(raiden.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(raiden.dist, "get_world_size", lambda: 1)
@@ -805,3 +819,151 @@ def test_end_to_end_start_update_weights_with_raiden_coordinator(
         asyncio.run(_scenario())
     finally:
         coord.close()
+
+
+def test_coordinator_close_ordering_and_in_flight_nonblocking(monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_miles_coordinator()
+    from miles.ray.rollout.inference_controller import UpdatableEngines
+
+    from tpu_weight_sync.integrations.miles import raiden_coordinator as rc_mod
+
+    state = _install_fake_tpu_sync(
+        monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")]
+    )
+    monkeypatch.setattr(rc_mod.NodeProbeMixin, "_get_node_ip", staticmethod(lambda: "10.0.0.1"))
+
+    # Clean close runs controller.stop() on the single worker thread before returning.
+    coord = rc_mod.RaidenCoordinator(_coord_args())
+    _ = coord.controller_address
+    caller_thread = threading.current_thread()
+    stop_threads: list[threading.Thread] = []
+    orig_stop = coord._controller.stop
+    monkeypatch.setattr(
+        coord._controller, "stop", lambda: (stop_threads.append(threading.current_thread()), orig_stop())[-1]
+    )
+    coord.close()
+    assert len(stop_threads) == 1 and stop_threads[0] is not caller_thread
+
+    # Poisoned/in-flight close returns promptly without racing server.stop() against a
+    # blocked start_transfer(); stop runs on the worker thread once start_transfer() exits.
+    ctrl_cls = raiden_controller.controller_module().RaidenController
+    orig_start = ctrl_cls.start_transfer
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def _blocked_start(self, **kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+        order.append("start_transfer_exit")
+        return orig_start(self, **kwargs)
+
+    monkeypatch.setattr(ctrl_cls, "start_transfer", _blocked_start)
+    coord2 = rc_mod.RaidenCoordinator(_coord_args())
+    info = UpdatableEngines([_FakeEngine("c0", [])], [1], [0], ["c0"], {"c0": "h0"})
+    payload = {"manifest": [["w", [2], "bfloat16"]], "num_trainer_ranks": 1, "skip_d2h": False}
+
+    async def _scenario() -> None:
+        stopped_before = state["stopped"]
+        _ = coord2.controller_address
+        orig_stop2 = coord2._controller.stop
+        stopped_ev = threading.Event()
+        monkeypatch.setattr(
+            coord2._controller,
+            "stop",
+            lambda: (order.append("controller_stop"), orig_stop2(), stopped_ev.set())[-1],
+        )
+        with pytest.raises(TimeoutError):
+            await coord2.publish(info, payload, weight_version=1, timeout_s=0.3)
+        assert started.is_set() and coord2.in_flight and coord2.poisoned
+        t0 = time.monotonic()
+        coord2.close()
+        assert time.monotonic() - t0 < 1.0
+        assert state["stopped"] == stopped_before
+        release.set()
+        await asyncio.to_thread(stopped_ev.wait, 2.0)
+        assert stopped_ev.is_set()
+        assert state["stopped"] == stopped_before + 1
+        assert order == ["start_transfer_exit", "controller_stop"]
+
+    asyncio.run(_scenario())
+
+
+def test_coordinated_unbind_error_clears_pending_and_d2h_excludes_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    miles_proto = _require_miles_coordinator()
+    from tpu_weight_sync.integrations.miles import raiden
+
+    state = _install_fake_tpu_sync(monkeypatch, registered=[("trainer", "0", "weights")])
+    monkeypatch.setattr(raiden.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(raiden.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(raiden, "agree_on_failure_context", lambda **_kw: nullcontext())
+    monkeypatch.setattr(raiden, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(raiden.current_platform, "current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(raiden.NodeProbeMixin, "_get_node_ip", staticmethod(lambda: "10.0.0.2"))
+    monkeypatch.setattr(
+        raiden,
+        "gather_and_validate_manifest",
+        lambda local_weights, **_kw: (
+            {n: list(t.shape) for n, t, _ in local_weights},
+            {n: str(t.dtype).removeprefix("torch.") for n, t, _ in local_weights},
+        ),
+    )
+
+    proto = raiden.UpdateWeightTpuSync(
+        _coord_args(tpu_sync_return_after_d2h=True, pause_generation_mode="retract")
+    )
+    proto.connect([], [], [], [], None, None, "target")
+    seen_flags: list[bool] = []
+    clock = [0.0]
+
+    def _fake_all_ranks(flag: bool) -> bool:
+        seen_flags.append(flag)
+        clock[0] += 10.0
+        return flag
+
+    def _fake_d2h(ws) -> None:
+        clock[0] += 2.0
+        ws.d2h_calls += 1
+
+    monkeypatch.setattr(raiden, "_all_ranks_true", _fake_all_ranks)
+    monkeypatch.setattr(raiden, "_run_d2h", _fake_d2h)
+    monkeypatch.setattr(raiden.time, "perf_counter", lambda: clock[0])
+
+    # Cold sync with d2h_and_unbind=False still enters _all_ranks_true(False).
+    proto.set_attempt_context({"controller_address": "10.0.0.1:9000", "d2h_and_unbind": False})
+    proto.begin_sync(1, lambda **_kw: iter(()))
+    proto.send_bucket([("w", torch.ones(2, 2, dtype=torch.bfloat16))])
+    proto.after_base_weights()
+    assert seen_flags == [False]
+    assert proto.pop_pending_publish_payload()["skip_d2h"] is False
+    proto.complete_coordinated_sync(
+        miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.FAILED)
+    )
+
+    # Warm sync measures d2h_s without the 10s spent inside _all_ranks_true.
+    proto.set_attempt_context({"controller_address": "10.0.0.1:9000", "d2h_and_unbind": True})
+    proto.begin_sync(2, lambda **_kw: iter(()))
+    proto.send_bucket([("w", torch.ones(2, 2, dtype=torch.bfloat16))])
+    proto.after_base_weights()
+    assert seen_flags == [False, True]
+    assert proto.pop_pending_publish_payload()["skip_d2h"] is True
+    metrics = proto.complete_coordinated_sync(
+        miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.SUCCEEDED)
+    )
+    assert metrics["tpu_sync/bind_s"] == pytest.approx(10.0)
+    assert metrics["tpu_sync/d2h_s"] == pytest.approx(2.0)
+
+    # Exception in _unbind_weights() still clears has_pending_sync.
+    proto.set_attempt_context({"controller_address": "10.0.0.1:9000", "d2h_and_unbind": False})
+    proto.begin_sync(3, lambda **_kw: iter(()))
+    proto.send_bucket([("w", torch.ones(2, 2, dtype=torch.bfloat16))])
+    proto.after_base_weights()
+    ws = state["synchronizers"][-1]
+    monkeypatch.setattr(ws, "unbind_weights", lambda: (_ for _ in ()).throw(RuntimeError("unbind boom")))
+    with pytest.raises(RuntimeError, match="unbind boom"):
+        proto.complete_coordinated_sync(
+            miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.FAILED)
+        )
+    assert proto.has_pending_sync is False

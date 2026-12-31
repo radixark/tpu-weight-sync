@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any
 
@@ -126,11 +127,19 @@ class RaidenTransferController:
 
     def __init__(self, *, bind_ip: str) -> None:
         module = controller_module()
+        self._lock = threading.Lock()
         self._controller = module.RaidenController(port=0)
         self._server = module.RaidenControllerServer(self._controller)
         port = self._server.start()
         self.address = f"{bind_ip}:{port}"
         logger.info("[tpu-sync] RaidenController started at %s", self.address)
+
+    def _require_controller(self) -> Any:
+        with self._lock:
+            controller = self._controller
+        if controller is None:
+            raise RuntimeError("[tpu-sync] RaidenTransferController has been stopped")
+        return controller
 
     @staticmethod
     def _transfer_units(src_ranks: int, dst_units_by_cell: dict[str, int]) -> tuple[list[Any], list[Any]]:
@@ -149,8 +158,9 @@ class RaidenTransferController:
         dst_units_by_cell: dict[str, int],
         timeout_s: float,
     ) -> None:
+        controller = self._require_controller()
         src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
-        wait_for_registration(self._controller, src_units + dst_units, timeout_s=timeout_s)
+        wait_for_registration(controller, src_units + dst_units, timeout_s=timeout_s)
 
     def transfer(
         self,
@@ -163,9 +173,10 @@ class RaidenTransferController:
         timeout_s: float,
         skip_d2h: bool = False,
     ) -> None:
+        controller = self._require_controller()
         src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
         extra: dict[str, Any] = {"skip_d2h": True} if skip_d2h else {}
-        transfer = self._controller.start_transfer(
+        transfer = controller.start_transfer(
             src_units=src_units,
             dst_units=dst_units,
             dst_mem_type=controller_module().RaidenMemoryType.DRAM,
@@ -209,7 +220,8 @@ class RaidenTransferController:
 
     def stop(self) -> None:
         """Stop the controller RPC server (idempotent)."""
-        server, self._server = self._server, None
-        self._controller = None
+        with self._lock:
+            server, self._server = self._server, None
+            self._controller = None
         if server is not None:
             server.stop()
