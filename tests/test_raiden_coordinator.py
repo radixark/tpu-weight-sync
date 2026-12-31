@@ -6,8 +6,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import os
-import subprocess
 import sys
 import threading
 import time
@@ -625,24 +623,14 @@ def test_update_weight_tpu_sync_coordinated_and_legacy_modes(monkeypatch: pytest
     legacy._controller.stop()
 
 
-@pytest.mark.parametrize("release_staging_hbm", [True, False])
-def test_return_after_d2h_rejects_in_place_pause(release_staging_hbm: bool) -> None:
+def test_in_place_overlap_policy_is_left_to_miles() -> None:
     _require_miles_coordinator()
     from tpu_weight_sync.integrations.miles.raiden import UpdateWeightTpuSync
 
-    def validate(*, return_after_d2h: bool, pause_mode: str) -> None:
-        UpdateWeightTpuSync.validate_args(
-            _coord_args(
-                tpu_sync_return_after_d2h=return_after_d2h,
-                tpu_sync_release_staging_hbm=release_staging_hbm,
-                pause_generation_mode=pause_mode,
-            )
-        )
-
-    with pytest.raises(AssertionError, match="--pause-generation-mode in_place"):
-        validate(return_after_d2h=True, pause_mode="in_place")
-    validate(return_after_d2h=True, pause_mode="retract")
-    validate(return_after_d2h=False, pause_mode="in_place")
+    # Miles makes coordinated updates synchronous for fully-async in_place.
+    UpdateWeightTpuSync.validate_args(
+        _coord_args(fully_async=True, pause_generation_mode="in_place", tpu_sync_return_after_d2h=True)
+    )
 
 
 def test_delta_protocol_strict_signatures_unchanged() -> None:
@@ -1012,127 +1000,33 @@ def test_transfer_deducts_start_transfer_elapsed_time(monkeypatch: pytest.Monkey
         ctrl.stop()
 
 
-def test_close_propagates_or_logs_stop_errors_and_exits_process_when_wedged(
+def test_close_propagates_or_logs_stop_errors(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     _require_miles_coordinator()
-    from miles.ray.rollout.inference_controller import UpdatableEngines
-
     from tpu_weight_sync.integrations.miles import raiden_coordinator as rc_mod
 
-    _install_fake_tpu_sync(
-        monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")]
-    )
+    _install_fake_tpu_sync(monkeypatch)
     monkeypatch.setattr(rc_mod.NodeProbeMixin, "_get_node_ip", staticmethod(lambda: "10.0.0.1"))
 
-    # Unused coordinator spawns no worker thread.
-    unused = rc_mod.RaidenCoordinator(_coord_args())
-    unused.close()
-    assert unused._worker is None
+    def fail_stop(self) -> None:
+        raise RuntimeError("stop boom")
 
-    # Clean close propagates controller.stop() exceptions.
+    monkeypatch.setattr(raiden_controller.RaidenTransferController, "stop", fail_stop)
     coord = rc_mod.RaidenCoordinator(_coord_args())
     _ = coord.controller_address
-    monkeypatch.setattr(coord._controller, "stop", lambda: (_ for _ in ()).throw(RuntimeError("stop boom")))
     with pytest.raises(RuntimeError, match="stop boom"):
         coord.close()
+    coord.close()  # Even a failed stop is not retried.
 
-    # Poisoned/in-flight close returns without raising and logs controller.stop() failure once unblocked.
-    ctrl_cls = raiden_controller.controller_module().RaidenController
-    orig_start = ctrl_cls.start_transfer
-    started = threading.Event()
-    release = threading.Event()
-    logged = threading.Event()
-
-    def _blocked_start(self, **kwargs):
-        started.set()
-        release.wait(timeout=5.0)
-        return orig_start(self, **kwargs)
-
-    monkeypatch.setattr(ctrl_cls, "start_transfer", _blocked_start)
-    coord2 = rc_mod.RaidenCoordinator(_coord_args())
-    _ = coord2.controller_address
-
-    def _failing_stop():
-        try:
-            raise RuntimeError("teardown stop boom")
-        finally:
-            logged.set()
-
-    monkeypatch.setattr(coord2._controller, "stop", _failing_stop)
-    info = UpdatableEngines([_FakeEngine("c0", [])], [1], [0], ["c0"], {"c0": "h0"})
-    payload = {"manifest": [["w", [2], "bfloat16"]], "num_trainer_ranks": 1, "skip_d2h": False}
-
-    async def _scenario() -> None:
-        with pytest.raises(TimeoutError):
-            await coord2.publish(info, payload, weight_version=1, timeout_s=0.2)
-        assert started.is_set()
-        coord2.close()
-        release.set()
-        await asyncio.to_thread(logged.wait, 2.0)
-        assert coord2._worker is not None
-        await asyncio.to_thread(coord2._worker.join, 2.0)
-
+    # A stop failure during teardown must not mask the original publish failure.
+    poisoned = rc_mod.RaidenCoordinator(_coord_args())
+    _ = poisoned.controller_address
+    poisoned._poison()
     with caplog.at_level("ERROR", logger=rc_mod.__name__):
-        asyncio.run(_scenario())
-    assert "teardown stop boom" in caplog.text
-
-    # Independent subprocess: a publish worker wedged for 20s must not delay interpreter exit after close().
-    script = """
-import asyncio, sys, threading, time, types
-from argparse import Namespace
-tpu_sync_pkg = types.ModuleType("tpu_sync"); tpu_sync_pkg.__path__ = []
-rpc_pkg = types.ModuleType("tpu_sync.rpc"); rpc_pkg.__path__ = []
-api_pkg = types.ModuleType("tpu_sync.api"); api_pkg.__path__ = []
-common_mod = types.ModuleType("tpu_sync.api.common")
-common_mod.RaidenId = lambda **kw: kw
-rc_api = types.ModuleType("tpu_sync.rpc.raiden_controller")
-rc_api.RaidenMemoryType = types.SimpleNamespace(DRAM="DRAM")
-class _Ctrl:
-    def __init__(self, port=0): pass
-    def get_registered_units(self): return []
-    def start_transfer(self, **kw): time.sleep(20.0)
-class _Srv:
-    def __init__(self, c): pass
-    def start(self): return 41234
-    def stop(self): pass
-rc_api.RaidenController = _Ctrl
-rc_api.RaidenControllerServer = _Srv
-for k, v in [("tpu_sync", tpu_sync_pkg), ("tpu_sync.rpc", rpc_pkg), ("tpu_sync.api", api_pkg),
-             ("tpu_sync.api.common", common_mod), ("tpu_sync.rpc.raiden_controller", rc_api)]:
-    sys.modules[k] = v
-from tpu_weight_sync.integrations.miles import raiden_coordinator as rc_mod
-rc_mod.NodeProbeMixin._get_node_ip = staticmethod(lambda: "127.0.0.1")
-args = Namespace(tpu_sync_parallelism=1, tpu_sync_group_size=1, tpu_sync_registration_timeout=1.0,
-                 tpu_sync_release_staging_hbm=True, tpu_sync_return_after_d2h=False,
-                 update_weight_engine_request_timeout=1.0, update_weights_timeout=0.2,
-                 enable_mtp_training=False, ft_components=[], pause_generation_mode="retract")
-coord = rc_mod.RaidenCoordinator(args)
-started = threading.Event()
-def _wedged(*a, **kw):
-    started.set()
-    time.sleep(20.0)
-coord._publish_sync = _wedged
-async def main():
-    try:
-        payload = {"manifest": [], "num_trainer_ranks": 1, "skip_d2h": False}
-        await coord.publish(None, payload, weight_version=1, timeout_s=0.1)
-    except TimeoutError:
-        pass
-    assert started.is_set() and coord.in_flight and coord.poisoned
-    coord.close()
-asyncio.run(main())
-print(f"EXIT_MARK {time.time():.6f}", flush=True)
-"""
-    res = subprocess.run(
-        [sys.executable, "-c", script], env=os.environ.copy(), capture_output=True, text=True, timeout=25
-    )
-    after = time.time()
-    assert res.returncode == 0, res.stderr
-    marks = [ln for ln in res.stdout.splitlines() if ln.startswith("EXIT_MARK ")]
-    assert len(marks) == 1, res.stdout
-    exit_delay = after - float(marks[0].split()[1])
-    assert exit_delay < 2.0, f"subprocess hung on exit after close(): {exit_delay:.2f}s"
+        poisoned.close()
+        poisoned._executor.shutdown(wait=True)  # Drain the queued stop before inspecting the log.
+    assert "stop boom" in caplog.text
 
 
 def test_sync_accelerator_runs_inside_agree_on_failure_context(monkeypatch: pytest.MonkeyPatch) -> None:

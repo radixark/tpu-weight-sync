@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import threading
 import time
-from collections.abc import Callable, Sequence
-from concurrent.futures import Future
+from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -91,6 +90,13 @@ def _require_alive(updaters: Sequence[_RolloutCellUpdater], *, stage: str) -> li
     return alive
 
 
+def _log_stop_failure(future: Future[None]) -> None:
+    try:
+        future.result()
+    except Exception:
+        logger.exception("[tpu-sync] failed to stop controller after teardown")
+
+
 class RaidenCoordinator(WeightUpdateCoordinator):
     """Owns the Raiden controller and rollout engine session for one training driver."""
 
@@ -106,8 +112,7 @@ class RaidenCoordinator(WeightUpdateCoordinator):
 
         self._lock = threading.Lock()
         self._controller: RaidenTransferController | None = None
-        self._queue: queue.SimpleQueue[tuple[Future[Any], Callable[[], Any]] | None] = queue.SimpleQueue()
-        self._worker: threading.Thread | None = None
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tpu-sync-coordinator")
         self._initialized_cell_hashes: dict[str, str] = {}
         self._last_completed_cell_hashes: dict[str, str] | None = None
         self._registered_manifest: _Manifest | None = None
@@ -182,8 +187,8 @@ class RaidenCoordinator(WeightUpdateCoordinator):
             loop = asyncio.get_running_loop()
             with self._lock:
                 self._check_usable_locked()
-                cf_future = self._submit_locked(
-                    lambda: self._publish_sync(controller, address, info, staged, weight_version, deadline)
+                cf_future = self._executor.submit(
+                    self._publish_sync, controller, address, info, staged, weight_version, deadline
                 )
             future = asyncio.wrap_future(cf_future, loop=loop)
         except BaseException:
@@ -196,7 +201,7 @@ class RaidenCoordinator(WeightUpdateCoordinator):
                     self._last_completed_cell_hashes = None
             raise
         try:
-            # The transfer's own timeout starts only after synchronous plan construction and dispatch.
+            # Bound the caller's wait even while the worker is inside a synchronous call.
             return await asyncio.wait_for(future, timeout=deadline - time.monotonic())
         except (asyncio.CancelledError, asyncio.TimeoutError) as error:
             # A running worker thread cannot be interrupted; poison immediately so no later stage
@@ -212,60 +217,24 @@ class RaidenCoordinator(WeightUpdateCoordinator):
                 raise TimeoutError(f"[tpu-sync] publish exceeded its {budget_s:.3g}s deadline") from error
             raise
 
-    def _worker_loop(self) -> None:
-        while (item := self._queue.get()) is not None:
-            future, fn = item
-            if not future.set_running_or_notify_cancel():
-                continue
-            try:
-                result = fn()
-            except BaseException as exc:  # noqa: BLE001 - propagated to caller via future
-                future.set_exception(exc)
-            else:
-                future.set_result(result)
-
-    def _submit_locked(self, fn: Callable[[], Any]) -> Future[Any]:
-        if self._worker is None:
-            worker = threading.Thread(target=self._worker_loop, name="tpu-sync-coordinator", daemon=True)
-            worker.start()
-            self._worker = worker
-        future: Future[Any] = Future()
-        self._queue.put((future, fn))
-        return future
-
     def close(self) -> None:
-        """Stop the controller RPC server and worker thread (idempotent)."""
-        stop_future: Future[None] | None = None
+        """Queue controller shutdown after any in-flight publish (idempotent)."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             controller, self._controller = self._controller, None
             wait = not self._poisoned and not self._in_flight
-            if controller is not None:
-                if wait:
-                    stop_future = self._submit_locked(controller.stop)
-                else:
 
-                    def _stop_and_log(ctrl: RaidenTransferController = controller) -> None:
-                        try:
-                            ctrl.stop()
-                        except Exception:
-                            logger.exception("[tpu-sync] failed to stop controller after teardown")
-
-                    self._submit_locked(_stop_and_log)
-            worker = self._worker
-            if worker is not None:
-                self._queue.put(None)
-        # Serialize controller.stop() behind any in-flight publish on the single daemon
-        # worker so server.stop() never races an active RPC call (we do not rely on
-        # server.stop() to unblock a hung call). On clean shutdown, wait for the worker and
-        # propagate stop() errors. When poisoned or still in flight, return immediately;
-        # because the worker is a daemon thread, a wedged RPC will not block process exit.
-        if wait and worker is not None:
-            worker.join()
-        if stop_future is not None:
-            stop_future.result()
+        # publish() checks _closed and submits under the same lock. Stop runs last on the
+        # single worker, so server.stop() never races a controller call or needs to unblock it.
+        stop = self._executor.submit(controller.stop) if controller is not None else None
+        self._executor.shutdown(wait=wait)
+        if stop is not None:
+            if wait:
+                stop.result()
+            else:
+                stop.add_done_callback(_log_stop_failure)
 
     def _check_usable_locked(self) -> None:
         if self._closed:

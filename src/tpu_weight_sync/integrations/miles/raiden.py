@@ -215,14 +215,6 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
             assert not args.log_inference_engine_weight_checksums, (
                 "--tpu-sync-return-after-d2h is not yet supported with --log-inference-engine-weight-checksums."
             )
-            # in_place never flushes the prefix cache. With --fully-async, Miles relies on a new cache key per
-            # training step instead, and it can switch to the next key before publish() has paused the engines.
-            # Prefixes computed with the old weights would then be reused after the install.
-            assert args.pause_generation_mode != "in_place", (
-                "--tpu-sync-return-after-d2h is not yet supported with --pause-generation-mode in_place: "
-                "prefix cache entries computed with the old weights could be reused after the update. "
-                "Use the default, retract."
-            )
 
     @classmethod
     def validate_model_config(cls, args, model_config: object) -> None:
