@@ -6,12 +6,14 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
 import types
 from argparse import Namespace
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import pytest
@@ -966,4 +968,208 @@ def test_coordinated_unbind_error_clears_pending_and_d2h_excludes_collective(
         proto.complete_coordinated_sync(
             miles_proto.WeightUpdatePublishResult(status=miles_proto.WeightUpdatePublishStatus.FAILED)
         )
+    assert proto.has_pending_sync is False
+
+
+def test_transfer_deducts_start_transfer_elapsed_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_tpu_sync(
+        monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")]
+    )
+    ctrl = raiden_controller.RaidenTransferController(bind_ip="127.0.0.1")
+    clock = [10.0]
+    seen_timeouts: list[float] = []
+    orig_start = ctrl._controller.start_transfer
+
+    def _slow_start(**kwargs):
+        clock[0] += 0.6
+        return orig_start(**kwargs)
+
+    orig_wait_for = raiden_controller.asyncio.wait_for
+
+    def _spy_wait_for(aw, timeout):
+        seen_timeouts.append(timeout)
+        return orig_wait_for(aw, timeout=timeout)
+
+    monkeypatch.setattr(ctrl._controller, "start_transfer", _slow_start)
+    monkeypatch.setattr(raiden_controller.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(raiden_controller.asyncio, "wait_for", _spy_wait_for)
+    try:
+        ctrl.transfer(
+            src_ranks=1, dst_units_by_cell={"c0": 1}, sync_uuid=1, parallelism=1, group_size=1, timeout_s=1.0
+        )
+        assert seen_timeouts == [pytest.approx(0.4)]
+
+        with pytest.raises(TimeoutError, match="start_transfer exceeded"):
+            ctrl.transfer(
+                src_ranks=1,
+                dst_units_by_cell={"c0": 1},
+                sync_uuid=2,
+                parallelism=1,
+                group_size=1,
+                timeout_s=0.5,
+            )
+    finally:
+        ctrl.stop()
+
+
+def test_close_propagates_or_logs_stop_errors_and_exits_process_when_wedged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _require_miles_coordinator()
+    from miles.ray.rollout.inference_controller import UpdatableEngines
+
+    from tpu_weight_sync.integrations.miles import raiden_coordinator as rc_mod
+
+    _install_fake_tpu_sync(
+        monkeypatch, registered=[("trainer", "0", "weights"), ("engine-c0", "0", "weights")]
+    )
+    monkeypatch.setattr(rc_mod.NodeProbeMixin, "_get_node_ip", staticmethod(lambda: "10.0.0.1"))
+
+    # Unused coordinator spawns no worker thread.
+    unused = rc_mod.RaidenCoordinator(_coord_args())
+    unused.close()
+    assert unused._worker is None
+
+    # Clean close propagates controller.stop() exceptions.
+    coord = rc_mod.RaidenCoordinator(_coord_args())
+    _ = coord.controller_address
+    monkeypatch.setattr(coord._controller, "stop", lambda: (_ for _ in ()).throw(RuntimeError("stop boom")))
+    with pytest.raises(RuntimeError, match="stop boom"):
+        coord.close()
+
+    # Poisoned/in-flight close returns without raising and logs controller.stop() failure once unblocked.
+    ctrl_cls = raiden_controller.controller_module().RaidenController
+    orig_start = ctrl_cls.start_transfer
+    started = threading.Event()
+    release = threading.Event()
+    logged = threading.Event()
+
+    def _blocked_start(self, **kwargs):
+        started.set()
+        release.wait(timeout=5.0)
+        return orig_start(self, **kwargs)
+
+    monkeypatch.setattr(ctrl_cls, "start_transfer", _blocked_start)
+    coord2 = rc_mod.RaidenCoordinator(_coord_args())
+    _ = coord2.controller_address
+
+    def _failing_stop():
+        try:
+            raise RuntimeError("teardown stop boom")
+        finally:
+            logged.set()
+
+    monkeypatch.setattr(coord2._controller, "stop", _failing_stop)
+    info = UpdatableEngines([_FakeEngine("c0", [])], [1], [0], ["c0"], {"c0": "h0"})
+    payload = {"manifest": [["w", [2], "bfloat16"]], "num_trainer_ranks": 1, "skip_d2h": False}
+
+    async def _scenario() -> None:
+        with pytest.raises(TimeoutError):
+            await coord2.publish(info, payload, weight_version=1, timeout_s=0.2)
+        assert started.is_set()
+        coord2.close()
+        release.set()
+        await asyncio.to_thread(logged.wait, 2.0)
+        assert coord2._worker is not None
+        await asyncio.to_thread(coord2._worker.join, 2.0)
+
+    with caplog.at_level("ERROR", logger=rc_mod.__name__):
+        asyncio.run(_scenario())
+    assert "teardown stop boom" in caplog.text
+
+    # Independent subprocess: a publish worker wedged for 20s must not delay interpreter exit after close().
+    script = """
+import asyncio, sys, threading, time, types
+from argparse import Namespace
+tpu_sync_pkg = types.ModuleType("tpu_sync"); tpu_sync_pkg.__path__ = []
+rpc_pkg = types.ModuleType("tpu_sync.rpc"); rpc_pkg.__path__ = []
+api_pkg = types.ModuleType("tpu_sync.api"); api_pkg.__path__ = []
+common_mod = types.ModuleType("tpu_sync.api.common")
+common_mod.RaidenId = lambda **kw: kw
+rc_api = types.ModuleType("tpu_sync.rpc.raiden_controller")
+rc_api.RaidenMemoryType = types.SimpleNamespace(DRAM="DRAM")
+class _Ctrl:
+    def __init__(self, port=0): pass
+    def get_registered_units(self): return []
+    def start_transfer(self, **kw): time.sleep(20.0)
+class _Srv:
+    def __init__(self, c): pass
+    def start(self): return 41234
+    def stop(self): pass
+rc_api.RaidenController = _Ctrl
+rc_api.RaidenControllerServer = _Srv
+for k, v in [("tpu_sync", tpu_sync_pkg), ("tpu_sync.rpc", rpc_pkg), ("tpu_sync.api", api_pkg),
+             ("tpu_sync.api.common", common_mod), ("tpu_sync.rpc.raiden_controller", rc_api)]:
+    sys.modules[k] = v
+from tpu_weight_sync.integrations.miles import raiden_coordinator as rc_mod
+rc_mod.NodeProbeMixin._get_node_ip = staticmethod(lambda: "127.0.0.1")
+args = Namespace(tpu_sync_parallelism=1, tpu_sync_group_size=1, tpu_sync_registration_timeout=1.0,
+                 tpu_sync_release_staging_hbm=True, tpu_sync_return_after_d2h=False,
+                 update_weight_engine_request_timeout=1.0, update_weights_timeout=0.2,
+                 enable_mtp_training=False, ft_components=[], pause_generation_mode="retract")
+coord = rc_mod.RaidenCoordinator(args)
+started = threading.Event()
+def _wedged(*a, **kw):
+    started.set()
+    time.sleep(20.0)
+coord._publish_sync = _wedged
+async def main():
+    try:
+        payload = {"manifest": [], "num_trainer_ranks": 1, "skip_d2h": False}
+        await coord.publish(None, payload, weight_version=1, timeout_s=0.1)
+    except TimeoutError:
+        pass
+    assert started.is_set() and coord.in_flight and coord.poisoned
+    coord.close()
+asyncio.run(main())
+print(f"EXIT_MARK {time.time():.6f}", flush=True)
+"""
+    res = subprocess.run(
+        [sys.executable, "-c", script], env=os.environ.copy(), capture_output=True, text=True, timeout=25
+    )
+    after = time.time()
+    assert res.returncode == 0, res.stderr
+    marks = [ln for ln in res.stdout.splitlines() if ln.startswith("EXIT_MARK ")]
+    assert len(marks) == 1, res.stdout
+    exit_delay = after - float(marks[0].split()[1])
+    assert exit_delay < 2.0, f"subprocess hung on exit after close(): {exit_delay:.2f}s"
+
+
+def test_sync_accelerator_runs_inside_agree_on_failure_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    _require_miles_coordinator()
+    from tpu_weight_sync.integrations.miles import raiden
+
+    _install_fake_tpu_sync(monkeypatch, registered=[("trainer", "0", "weights")])
+    monkeypatch.setattr(raiden.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(raiden.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(raiden, "get_gloo_group", lambda: None)
+    monkeypatch.setattr(raiden.current_platform, "current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(raiden.NodeProbeMixin, "_get_node_ip", staticmethod(lambda: "10.0.0.2"))
+
+    active_contexts: list[str] = []
+    sync_seen_contexts: list[str] = []
+
+    @contextmanager
+    def _track_ctx(*, context: str):
+        active_contexts.append(context)
+        try:
+            yield
+        finally:
+            active_contexts.pop()
+
+    def _boom_sync() -> None:
+        sync_seen_contexts.extend(active_contexts)
+        raise RuntimeError("device sync failed")
+
+    monkeypatch.setattr(raiden, "agree_on_failure_context", _track_ctx)
+    monkeypatch.setattr(raiden, "_sync_accelerator", _boom_sync)
+
+    proto = raiden.UpdateWeightTpuSync(_coord_args())
+    proto.connect([], [], [], [], None, None, "target")
+    proto.set_attempt_context({"controller_address": "10.0.0.1:9000", "d2h_and_unbind": False})
+    proto.begin_sync(1, lambda **_kw: iter(()))
+    proto.send_bucket([("w", torch.ones(2, 2, dtype=torch.bfloat16))])
+    with pytest.raises(RuntimeError, match="device sync failed"):
+        proto.after_base_weights()
+    assert sync_seen_contexts == ["[tpu-sync] sync accelerator"]
     assert proto.has_pending_sync is False

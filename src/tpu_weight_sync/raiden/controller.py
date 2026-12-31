@@ -174,6 +174,7 @@ class RaidenTransferController:
         skip_d2h: bool = False,
     ) -> None:
         controller = self._require_controller()
+        deadline = time.monotonic() + timeout_s
         src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
         extra: dict[str, Any] = {"skip_d2h": True} if skip_d2h else {}
         transfer = controller.start_transfer(
@@ -189,7 +190,12 @@ class RaidenTransferController:
             req_id=f"miles-{sync_uuid}-{time.time_ns()}",
             **extra,
         )
-        asyncio.run(asyncio.wait_for(transfer.wait(), timeout=timeout_s))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"[tpu-sync] sync#{sync_uuid} start_transfer exceeded its {timeout_s:.3g}s timeout"
+            )
+        asyncio.run(asyncio.wait_for(transfer.wait(), timeout=remaining))
 
     def wait_and_transfer(
         self,

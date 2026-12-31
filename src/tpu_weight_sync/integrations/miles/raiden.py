@@ -408,7 +408,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
         try:
             local_weights = sorted(self._collected_weights, key=lambda item: item[0])
-            _sync_accelerator()
+            with agree_on_failure_context(context="[tpu-sync] sync accelerator"):
+                _sync_accelerator()
             t_iter = time.perf_counter()
 
             weight_shapes, weight_dtypes = gather_and_validate_manifest(
@@ -474,7 +475,8 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
         t0 = self._iter_t0 if self._iter_t0 is not None else time.perf_counter()
         try:
             local_weights = sorted(self._collected_weights, key=lambda item: item[0])
-            _sync_accelerator()
+            with agree_on_failure_context(context="[tpu-sync] sync accelerator"):
+                _sync_accelerator()
             t_iter = time.perf_counter()
 
             weight_shapes, weight_dtypes = gather_and_validate_manifest(
