@@ -49,3 +49,42 @@ def test_moe_engine_layout_applies_only_when_engines_receive_the_weights(tmp_pat
         return
     with pytest.raises(AssertionError, match="needs engines of 8 devices"):
         UpdateWeightIci.validate_args(args)
+
+
+def test_send_bucket_packs_tensors_into_single_1d_int16_buffer(monkeypatch):
+    """Ensure UpdateWeightIci.send_bucket() packs buckets (incl. 3D conv1d) into one 1D int16 buffer."""
+    torch = pytest.importorskip("torch")
+    from unittest.mock import patch
+
+    import tpu_weight_sync.integrations.miles.ici as ici_mod
+
+    sent = []
+    proto = UpdateWeightIci.__new__(UpdateWeightIci)
+    proto._dst_slice_ranks = [4]
+    proto._pending_load = None
+    proto._streaming = True
+    proto.cell_updaters_of_cell_id = {}
+    proto._selector = "all"
+    proto.group_name = "ici"
+
+    def _fake_send(payload, dst_slice_rank, *, names):
+        sent.append((payload, dst_slice_rank, names))
+
+    monkeypatch.setattr(shared_slice, "send", _fake_send)
+    with (
+        patch.object(ici_mod.dist, "get_rank", return_value=0),
+        patch.object(ici_mod.dist, "all_reduce"),
+        patch.object(ici_mod, "get_gloo_group", return_value=None),
+    ):
+        proto.send_bucket(
+            [
+                ("conv1d.weight", torch.randn(16, 1, 4, dtype=torch.bfloat16)),
+                ("norm.weight", torch.randn(8, dtype=torch.float32)),
+            ]
+        )
+    assert len(sent) == 1
+    payload, dst, names = sent[0]
+    assert isinstance(payload, torch.Tensor)
+    assert payload.ndim == 1 and payload.dtype == torch.int16
+    assert dst == 4
+    assert names == ["conv1d.weight", "norm.weight"]
