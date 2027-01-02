@@ -5,6 +5,7 @@ from importlib import import_module
 
 _EXPORTS = {
     "RaidenConfig": ("raiden", "RaidenConfig"),
+    "RaidenCoordinator": ("raiden_coordinator", "RaidenCoordinator"),
     "TpuDeltaConfig": ("delta", "TpuDeltaConfig"),
     "UpdateWeightIci": ("ici", "UpdateWeightIci"),
     "UpdateWeightTpuDelta": ("delta", "UpdateWeightTpuDelta"),

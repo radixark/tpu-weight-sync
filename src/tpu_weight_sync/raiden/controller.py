@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any
 
@@ -122,15 +123,79 @@ def register_trainer_weights(
 
 
 class RaidenTransferController:
-    """Rank-zero owner of an in-process RaidenController and its RPC server."""
+    """Owner of an in-process RaidenController and its RPC server."""
 
     def __init__(self, *, bind_ip: str) -> None:
         module = controller_module()
+        self._lock = threading.Lock()
         self._controller = module.RaidenController(port=0)
         self._server = module.RaidenControllerServer(self._controller)
         port = self._server.start()
         self.address = f"{bind_ip}:{port}"
         logger.info("[tpu-sync] RaidenController started at %s", self.address)
+
+    def _require_controller(self) -> Any:
+        with self._lock:
+            controller = self._controller
+        if controller is None:
+            raise RuntimeError("[tpu-sync] RaidenTransferController has been stopped")
+        return controller
+
+    @staticmethod
+    def _transfer_units(src_ranks: int, dst_units_by_cell: dict[str, int]) -> tuple[list[Any], list[Any]]:
+        src_units = [unit_id("trainer", rank) for rank in range(src_ranks)]
+        dst_units = [
+            unit_id(engine_job_name(cell_id), rank)
+            for cell_id, tp_size in dst_units_by_cell.items()
+            for rank in range(tp_size)
+        ]
+        return src_units, dst_units
+
+    def wait_registered(
+        self,
+        *,
+        src_ranks: int,
+        dst_units_by_cell: dict[str, int],
+        timeout_s: float,
+    ) -> None:
+        controller = self._require_controller()
+        src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
+        wait_for_registration(controller, src_units + dst_units, timeout_s=timeout_s)
+
+    def transfer(
+        self,
+        *,
+        src_ranks: int,
+        dst_units_by_cell: dict[str, int],
+        sync_uuid: int,
+        parallelism: int,
+        group_size: int,
+        timeout_s: float,
+        skip_d2h: bool = False,
+    ) -> None:
+        controller = self._require_controller()
+        deadline = time.monotonic() + timeout_s
+        src_units, dst_units = self._transfer_units(src_ranks, dst_units_by_cell)
+        extra: dict[str, Any] = {"skip_d2h": True} if skip_d2h else {}
+        transfer = controller.start_transfer(
+            src_units=src_units,
+            dst_units=dst_units,
+            dst_mem_type=controller_module().RaidenMemoryType.DRAM,
+            use_block_chunks=True,
+            is_sender=True,
+            expected_block_count=0,
+            parallelism=parallelism,
+            group_size=group_size,
+            uuid=sync_uuid,
+            req_id=f"miles-{sync_uuid}-{time.time_ns()}",
+            **extra,
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"[tpu-sync] sync#{sync_uuid} start_transfer exceeded its {timeout_s:.3g}s timeout"
+            )
+        asyncio.run(asyncio.wait_for(transfer.wait(), timeout=remaining))
 
     def wait_and_transfer(
         self,
@@ -142,24 +207,27 @@ class RaidenTransferController:
         group_size: int,
         registration_timeout_s: float,
         transfer_timeout_s: float,
+        skip_d2h: bool = False,
     ) -> None:
-        src_units = [unit_id("trainer", rank) for rank in range(src_ranks)]
-        dst_units = [
-            unit_id(engine_job_name(cell_id), rank)
-            for cell_id, tp_size in dst_units_by_cell.items()
-            for rank in range(tp_size)
-        ]
-        wait_for_registration(self._controller, src_units + dst_units, timeout_s=registration_timeout_s)
-        transfer = self._controller.start_transfer(
-            src_units=src_units,
-            dst_units=dst_units,
-            dst_mem_type=controller_module().RaidenMemoryType.DRAM,
-            use_block_chunks=True,
-            is_sender=True,
-            expected_block_count=0,
+        self.wait_registered(
+            src_ranks=src_ranks,
+            dst_units_by_cell=dst_units_by_cell,
+            timeout_s=registration_timeout_s,
+        )
+        self.transfer(
+            src_ranks=src_ranks,
+            dst_units_by_cell=dst_units_by_cell,
+            sync_uuid=sync_uuid,
             parallelism=parallelism,
             group_size=group_size,
-            uuid=sync_uuid,
-            req_id=f"miles-{sync_uuid}-{time.time_ns()}",
+            timeout_s=transfer_timeout_s,
+            skip_d2h=skip_d2h,
         )
-        asyncio.run(asyncio.wait_for(transfer.wait(), timeout=transfer_timeout_s))
+
+    def stop(self) -> None:
+        """Stop the controller RPC server (idempotent)."""
+        with self._lock:
+            server, self._server = self._server, None
+            self._controller = None
+        if server is not None:
+            server.stop()
