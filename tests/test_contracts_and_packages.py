@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from tpu_weight_sync.contracts import ShardBlock, SyncReceipt, WeightManifest
+from tpu_weight_sync.contracts import NON_LAYER_UNIT, ShardBlock, SyncReceipt, WeightManifest, unit_of
 from tpu_weight_sync.delta import sender as delta_sender
 from tpu_weight_sync.ici import shared_slice
 from tpu_weight_sync.raiden.receiver import build_receive_spec, unroll_grouped_expert
@@ -34,6 +34,18 @@ def test_contracts_and_codec_import_without_torch() -> None:
 
 def test_shard_block_has_single_owner() -> None:
     assert delta_sender.ShardBlock is ShardBlock
+
+
+def test_unit_of_buckets_weight_names_and_module_paths_alike() -> None:
+    # Qwen3.5 experts: the module path and the per-expert checkpoint names share a unit.
+    assert unit_of("model.layers.12.mlp.experts") == 12
+    assert unit_of("model.layers.12.mlp.experts.3.gate_proj.weight") == 12
+    assert unit_of("model.language_model.layers.7.self_attn.q_proj.weight") == 7
+    assert unit_of("layers.3.self_attn.q_proj") == 3
+    assert unit_of("model.layers.3") == 3
+    assert unit_of("lm_head.weight") == NON_LAYER_UNIT
+    assert unit_of("model.sublayers.4.x") == NON_LAYER_UNIT
+    assert unit_of("model.layers.4x.weight") == NON_LAYER_UNIT
 
 
 def test_weight_manifest_and_sync_receipt_validation() -> None:
@@ -140,6 +152,10 @@ def test_pyproject_declares_sglang_entry_points() -> None:
     )
     assert eps["sglang_tpu.shared_slice_bootstrap"]["tpu_shared_slice"] == (
         "tpu_weight_sync.integrations.sglang:get_shared_slice_bootstrap"
+    )
+    # The layered-reload loader hooks reach SGLang through its general plugin group.
+    assert eps["sglang.srt.plugins"]["tpu_weight_sync_hooks"] == (
+        "tpu_weight_sync.integrations.sglang:register_hooks"
     )
 
 

@@ -14,6 +14,7 @@ from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 
 from tpu_weight_sync._tp_agree import agree_across_tp
+from tpu_weight_sync.integrations.sglang.layered_reload import LAYERED_RELOAD_ENV, layered_reload_enabled
 from tpu_weight_sync.raiden.receiver import DEFAULT_TRANSFER_TIMEOUT_S, TpuSyncReceiver
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,11 @@ def init_receiver(
         raise ValueError(
             f"tpu-sync weight sync does not support EPLB / expert location metadata with ep_size={ep_size}"
         )
+
+    if layered_reload_enabled():
+        # The session's restore was deferred to the tpu-delta install; a tpu-sync load
+        # would write checkpoint-shaped tensors into quantized parameters.
+        raise ValueError(f"{LAYERED_RELOAD_ENV}=1 engines take weight updates through tpu-delta only")
 
     prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
     if prev is not None:

@@ -26,6 +26,9 @@ tpu_shared_slice = "tpu_weight_sync.integrations.sglang:create_shared_slice_rece
 [project.entry-points."sglang_tpu.shared_slice_bootstrap"]
 tpu_shared_slice = "tpu_weight_sync.integrations.sglang:get_shared_slice_bootstrap"
 
+[project.entry-points."sglang.srt.plugins"]
+tpu_weight_sync_hooks = "tpu_weight_sync.integrations.sglang:register_hooks"
+
 [tool.ruff]
 line-length = 110
 

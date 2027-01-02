@@ -18,12 +18,19 @@ from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel
 from sglang.srt.utils.network import get_local_ip_auto
 
 from tpu_weight_sync._tp_agree import agree_across_tp
+from tpu_weight_sync.contracts import RELOAD_MODE_DIRECT, RELOAD_MODE_LAYERED
 from tpu_weight_sync.delta.receiver import (
     DEFAULT_H2D_CHUNK_BYTES,
     EXPERT_LAYOUT_ROW_MAJOR,
     Receiver,
 )
 from tpu_weight_sync.delta.receiver import ReceiveSpec as DeltaReceiveSpec
+from tpu_weight_sync.integrations.sglang.layered_reload import (
+    LAYERED_RELOAD_ENV,
+    layered_reload_enabled,
+    open_reload,
+    require_hooks_active,
+)
 from tpu_weight_sync.integrations.sglang.raiden_handlers import accepts_grouped_expert_keys
 from tpu_weight_sync.raiden.receiver import (
     DEFAULT_TRANSFER_TIMEOUT_S,
@@ -291,9 +298,14 @@ def init_receiver(
             f"tpu-delta weight sync does not support PD disaggregation (disaggregation_mode={disagg_mode!r})"
         )
     model_config = runner.model_config
-    if model_config.quantization is not None:
+    layered = layered_reload_enabled()
+    if layered:
+        # begin_weight_update runs before any install; without the hooks it restores the whole model.
+        require_hooks_active()
+    if model_config.quantization is not None and not (layered and model_config.quantization == "fp8"):
         raise ValueError(
-            f"tpu-delta requires unquantized BF16 rollout engines, got quantization={model_config.quantization!r}"
+            "tpu-delta requires unquantized BF16 rollout engines, got "
+            f"quantization={model_config.quantization!r}; FP8 engines need {LAYERED_RELOAD_ENV}=1"
         )
     if model_config.dtype != torch.bfloat16:
         raise ValueError(f"tpu-delta requires a BF16 rollout model, got dtype={model_config.dtype}")
@@ -347,6 +359,9 @@ def init_receiver(
     pretiled_enabled = _pretiled_experts_enabled()
     if pretiled_enabled and not unroll_grouped_experts:
         raise ValueError("TPU_DELTA_PRETILED_EXPERTS=1 requires unroll_grouped_experts=True")
+    if pretiled_enabled and layered:
+        # The layered install loads every tensor of a restored unit through the model loader.
+        raise ValueError(f"TPU_DELTA_PRETILED_EXPERTS=1 cannot be combined with {LAYERED_RELOAD_ENV}=1")
     direct_targets: dict[str, tuple[Any, str, bool]] | None = None
     if unroll_grouped_experts and (pretiled_enabled or _direct_expert_copy_enabled()):
         direct_targets = _build_direct_expert_targets(
@@ -380,6 +395,7 @@ def init_receiver(
         pretiled_targets=pretiled_targets,
         agree_across_tp=agree_across_tp,
         unroll_grouped_expert=unroll_grouped_expert,
+        reload_mode=RELOAD_MODE_LAYERED if layered else RELOAD_MODE_DIRECT,
     )
     if direct_targets is not None and not pretiled_enabled:
         context.state[_DIRECT_EXPERTS_KEY] = direct_targets
@@ -446,6 +462,7 @@ def install(
     runner = None
     target_version = None
     stream_id = None
+    unit_installer = None
     local_exc: Exception | None = None
     try:
         if receiver is None:
@@ -454,6 +471,16 @@ def install(
         target_version = payload["target_version"]
         stream_id = payload["stream_id"]
         receiver.validate_install(stream_id=stream_id, target_version=target_version)
+        if receiver.reload_mode == RELOAD_MODE_LAYERED:
+            # The mode the receiver registered at init_receiver decides, not the environment at install
+            # time. begin_weight_update skipped the global restore, so the units are restored here.
+            unit_installer = open_reload(runner.model)
+            if unit_installer is None:
+                raise RuntimeError(
+                    f"the receiver registered reload_mode={RELOAD_MODE_LAYERED!r} ({LAYERED_RELOAD_ENV}=1) "
+                    "but begin_weight_update opened no layered reload on this engine"
+                )
+            unit_installer.driven = True
     except Exception as exc:  # noqa: BLE001 - agreed across TP before entering receiver.install()
         local_exc = exc
     if context.tp_size > 1:
@@ -520,6 +547,7 @@ def install(
         load_chunk=_load_chunk,
         h2d_chunk_bytes=(DEFAULT_H2D_CHUNK_BYTES if raw_chunk_bytes is None else raw_chunk_bytes),
         emit_grouped_experts=emit_grouped,
+        unit_installer=unit_installer,
     )
     if emit_grouped and direct_targets is not None and final_weights:
         final_weights, d_cnt, fb_cnt, copy_s, unroll_s = _direct_copy_grouped_experts(

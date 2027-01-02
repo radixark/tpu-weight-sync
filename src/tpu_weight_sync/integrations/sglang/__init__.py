@@ -29,8 +29,16 @@ def get_shared_slice_bootstrap():
     return get_bootstrap()
 
 
+def register_hooks() -> None:
+    """``sglang.srt.plugins`` entry point: the loader hooks of the layered tpu-delta reload."""
+    from .layered_reload import register_hooks as _register
+
+    _register()
+
+
 __all__ = [
     "create_shared_slice_receiver",
     "get_handlers",
     "get_shared_slice_bootstrap",
+    "register_hooks",
 ]
