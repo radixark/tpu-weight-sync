@@ -22,7 +22,7 @@ from miles.utils.distributed_utils import agree_on_failure_context, get_gloo_gro
 from miles.utils.misc import NodeProbeMixin
 from torch.distributed.tensor import DTensor
 
-from tpu_weight_sync.integrations.miles._common import call_plugin_engines
+from tpu_weight_sync.integrations.miles._common import call_plugin_engines, model_splits_experts_per_rank
 from tpu_weight_sync.raiden.controller import (
     RaidenTransferController,
     engine_job_name,
@@ -76,21 +76,6 @@ def _sync_accelerator() -> None:
         torch.accelerator.synchronize()
 
 
-def _model_splits_experts(model_config: object) -> bool:
-    from miles.backends.torchtitan_utils.hf_weight_iterator import adapter_splits_experts_per_rank
-    from torchtitan.models.common.moe import RoutedExperts
-
-    has_routed_experts = any(
-        True for layer in model_config.layers for _ in layer.traverse(RoutedExperts.Config, recurse=True)
-    )
-    if not has_routed_experts:
-        return False
-    adapter_cls = getattr(type(model_config)._owner, "state_dict_adapter_cls", None)
-    if adapter_cls is None:
-        return False
-    return adapter_splits_experts_per_rank(adapter_cls(model_config, None))
-
-
 class UpdateWeightTpuSync(WeightTransferProtocol):
     """Cross-slice DCN weight transfer protocol powered by google/tpu-sync."""
 
@@ -140,7 +125,7 @@ class UpdateWeightTpuSync(WeightTransferProtocol):
 
     @classmethod
     def validate_model_config(cls, args, model_config: object) -> None:
-        if _model_splits_experts(model_config):
+        if model_splits_experts_per_rank(model_config):
             adapter_cls = type(model_config)._owner.state_dict_adapter_cls
             raise ValueError(
                 f"tpu-sync weight transfer does not support {adapter_cls.__name__}: its "
