@@ -8,6 +8,8 @@ import zstandard as zstd
 
 _GAP = Struct("<IB")
 U32_MAX = 2**32 - 1
+# Compare 64-bit words one block at a time; a 2 MiB block stays resident in the last-level cache.
+_SCAN_WORDS = 1 << 18
 
 
 class DecodeError(ValueError):
@@ -56,6 +58,44 @@ def _rows(data) -> np.ndarray:
     return view
 
 
+def _changed_indices(words: np.ndarray, previous: np.ndarray) -> np.ndarray:
+    """Return the ascending indices where two ``<u2`` arrays differ, as ``np.flatnonzero(words != previous)``.
+
+    A delta changes a few percent of the elements, so compare 64-bit words first and expand only the
+    words that differ. A block in which more than a quarter of the words differ switches the rest of
+    the array to the direct scan; uniformly spread changes reach that from about 7 % of the elements
+    (1 - 0.75 ** 0.25), where the word-level search stops paying off.
+    """
+    head = words.size - words.size % 4
+    wide = words[:head].view("<u8")
+    wide_previous = previous[:head].view("<u8")
+    parts = []
+    start = 0
+    while start < wide.size:
+        stop = min(start + _SCAN_WORDS, wide.size)
+        differs = wide[start:stop] != wide_previous[start:stop]
+        count = np.count_nonzero(differs)
+        if count * 4 > stop - start:
+            rest = np.flatnonzero(words[4 * start :] != previous[4 * start :])
+            if start:
+                rest += 4 * start
+            parts.append(rest)
+            break
+        if count:
+            hits = np.flatnonzero(differs)
+            hits += start
+            lanes = np.flatnonzero(wide[hits].view("<u2") != wide_previous[hits].view("<u2"))
+            parts.append(4 * hits[lanes >> 2] + (lanes & 3))
+        start = stop
+    else:
+        tail = np.flatnonzero(words[head:] != previous[head:])
+        if tail.size:
+            parts.append(tail + head)
+    if len(parts) == 1:
+        return parts[0]
+    return np.concatenate(parts) if parts else np.empty(0, np.intp)
+
+
 def encode_change(old, new, *, dtype: str, level: int) -> Unchanged | Raw | Gap:
     current = byte_view(new).toreadonly()
     if old is None:
@@ -68,7 +108,7 @@ def encode_change(old, new, *, dtype: str, level: int) -> Unchanged | Raw | Gap:
     if len(current) // 2 > U32_MAX:
         raise ValueError("shard exceeds the TBD1 element limit")
     words = np.frombuffer(current, "<u2")
-    indices = np.flatnonzero(words != np.frombuffer(previous, "<u2"))
+    indices = _changed_indices(words, np.frombuffer(previous, "<u2"))
     if not indices.size:
         return Unchanged()
     # First gap is absolute. Subsequent gaps are positive offsets from the previous change.
